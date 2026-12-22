@@ -1,0 +1,39 @@
+# Requirements: mix-agenda-mobile
+
+## 1. Project
+
+- Path: `.` *(Expo + TypeScript mobile client in `mobile/` subfolder alongside backend `src/mixi/`)*
+
+## 2. Purpose & Scope
+
+This companion specification defines the **Mixi v1 mobile client** (Expo Prebuild / Development Builds + TypeScript, **Android-first** launch, **iOS-ready**). It implements the client-side responsibilities explicitly deferred in the backend design specification (`../mix-agenda/design/design.md` §Architecture — Backend Scope Note): camera capture and local-only photo preparation, 4-bucket scan review and conflict resolution UX, on-device/native voice transcription, device-local OS paper-sync notification scheduling, local-first planning views, fault-isolated mascot and accessory rendering, opt-in rewarded ad presentation, RevenueCat-backed store checkout UI, and client-side privacy/isolation boundaries.
+
+## 3. Canonical Requirements Reference
+
+To keep a single source of truth with zero conflicting copies, full user stories, functional requirement statements, approved acceptance criteria (Given/When/Then), constraints, and prohibitions remain authoritative in:
+
+- **Canonical SDDW Requirements:** [../mix-agenda/requirements.md](../mix-agenda/requirements.md) — **FR-01–FR-30** (Stories 1–5 and 11–13), **§6 Constraints & Prohibitions**, and **Full TDD**.
+- **Canonical Working Register:** [../../functional-requirements.md](../../functional-requirements.md) — preserves stable FR identifiers and records deferred requirements (**FR-31–FR-40**).
+- **Backend API & Persistence Contract:** [../mix-agenda/design/design.md](../mix-agenda/design/design.md) — authoritative HTTP endpoints, DTO schemas, error codes, `Idempotency-Key` rules, concurrency ETags, and schema/role boundaries.
+
+## 4. Mobile Client Responsibilities Summary (v1 In Scope)
+
+- **Brazilian Portuguese (FR-01–FR-30, backend §6).** Keep `pt-BR` as the only v1 interface language on every device, with no language selector or automatic language switch. Use it for Mixi's screens, TalkBack labels, permission explanations, errors, reminders, credit counts and store review. System and provider surfaces may follow their own locale. Request Brazilian Portuguese speech, preserve manual input when unavailable and send `locale: "pt-BR"` for typed and transcribed notes. Render calendar dates as `DD/MM/YYYY`, times as `HH:mm` and verified BRL amounts as e.g. `R$ 4,99`. Preserve the original currency, user text and wire values.
+
+- **Scan, review & safe sync (FR-01–FR-07, FR-11–FR-12):** Camera capture, orientation normalization, EXIF stripping and verification, JPEG/WebP compression (≤ 8 MB) in ephemeral cache (with optional opt-in device-local archive under separate retention consent), cloud-processing consent gate (§6), diff-only 4-bucket review (`ready`, `missing_appointments`, `uncertain_matches`, `conflicts`), inline edit/reclassify/discard with validation, default & per-appointment reminder editing, side-by-side Paper vs. Google Calendar conflict resolution, `If-Match` / `INTERVENING_CONFLICT` handling, and idempotent 1-tap Confirm / per-exception Resolve with durable restart recovery.
+- **Quick capture & device-local paper reminders (FR-08–FR-09):** Natural-language text and native speech-to-text capture (no audio retention, transparent cloud-vs-on-device speech disclosure, manual fallback on error/unintelligible input), editable draft confirmation without inventing missing dates, pending paper-sync notes list, per-note one-shot reminder overrides, manual `"Já anotei no papel"` confirmation, and reconciliation of backend pending-note snapshots into device-local OS notifications (wall-clock timezone/DST, reboot, permission denial/revocation, exact-alarm/Doze degradation, and read-only versioned deep-link navigation).
+- **Planning views, two-way task sync & Google OAuth (FR-03, FR-10–FR-12):** Local-first SQLite mirrors (`mixi_planning.db`) powering Daily, Weekly, and 4-category To-Do views (`overdue`, `upcoming`, `undated`, `completed`), serialized per-entry optimistic task completion/reopening with durable retry, `POST /google/sync` followed by projection refetch, local preservation of `local_scheduled_time` and date-only `due_date`, Android-compatible Google OAuth PKCE via backend HTTPS callback + verified App Link handoff, `DELETE /google/connection`, and quarantine of queued operations on `account_changed: true`.
+- **Mascot & accessory collection (FR-13–FR-16, FR-26–FR-30):** Fault-isolated Daily View mascot slot (default appearance before any unlocks, graceful fallback on artwork error, never obscuring scheduling info or blocking planning), swappable `MascotRenderer`, preview mode displaying credit price or ownership status without substituting another accessory on failure, optimistic-revision outfit equip/remove/clear at zero cost, atomic unlock flow handling `PRICE_CHANGED` / `INSUFFICIENT_BALANCE` / `BALANCE_UNAVAILABLE` / `already_owned: true`, and durable local owned-accessory cache so owned items never appear locked during store outages.
+- **Credits, optional rewarded ads & purchases (FR-17–FR-25):** Confirmed-only available credit balance display (never derived from cached ownership or pending rewards), server-provided planning reward rules/daily progress/reset time, explicit opt-in rewarded ad flow with native manifest auto-init disabled (opaque `session_id` SSV only, never granting credits client-side, resumable verification polling without replay), and 10-step RevenueCat-backed purchase flow preserving FastAPI as authority over `credit_purchases` intents, pre-authorization `terms_version` checks, and `credit_ledger` grants (never settling `PENDING` purchases).
+- **Privacy, isolation & security (§6):** Physically split SQLite databases (`mixi_planning.db` vs `mixi_economy.db`), ESLint CI import boundaries forbidding `domains/economy` ↔ `domains/planning` and isolating `domains/economy/ads/`, `expo-secure-store` for Mixi refresh tokens only (zero Google tokens on device), per-user `AccountScopedLifecycle` isolation/wipe on sign-out, `android.allowBackup: false` + Android 12+ `dataExtractionRules` + iOS backup exclusions, separate cloud-vision and local-photo-retention consents, and closed-union allowlisted `RedactingLogger` across JS and native crash hooks.
+
+## 5. Deferred Beyond v1 (Seam Only)
+
+- **Custom theme editor & saved themes (Stories 14–15, FR-31–FR-40):** No editor UI, asset picker, or saved-theme persistence in v1; only the lightweight `ThemeDefinition` + immutable `ProtectedSafetyTokens` (FR-36) seam and reserved `documentDirectory/mixi-theme-assets/<userId>/` namespace (plus future `mixi_preferences.db`) are defined now.
+- **On-device quantized VLM (Option 4):** Swappable `ScanExtractorAdapter` seam targeting `POST /api/v1/scans/extracted`; cloud VLM upload is used in v1.
+- **Paper-reschedule reminders & snooze (Story 8), time-sensitive task alerts (Story 9), full offline capture/editing (Story 10), undo batch sync (Story 6), private journal filtering (Story 7), 3D Digital Journal / Tour, and Scrapbooking:** Deferred beyond v1; notification scheduling stays behind a thin `LocalNotificationDriver` port ready for Story 8 categories and iOS 64-notification rolling windows.
+
+## 6. Testing Approach
+
+- **Full TDD:** Write failing tests first across all v1 requirements (**FR-01–FR-30**), the client Full TDD invariant matrix in `design/design.md`, and static ESLint domain-boundary rules before implementing production code.
+- **Layers:** Jest + React Native Testing Library + MSW (narrow native adapter mocks), ESLint architecture boundary enforcement in CI, Maestro E2E flows on Android emulator/device, and Better Design mobile checks (`get-review-rules`, `check-comprehension` with `surface: "phone"`, `inspect-spacing`) once screens are built.
