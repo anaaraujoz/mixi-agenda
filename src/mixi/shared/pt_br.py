@@ -28,6 +28,12 @@ _MESSAGES = {
     "STALE_REVISION": "Os dados mudaram. Atualize a tela e tente novamente.",
     "ALREADY_FINALIZED": "Esta revisão já foi finalizada.",
     "SESSION_EXPIRED": "A sessão de leitura expirou. Envie uma nova foto.",
+    "INVALID_STATE": "A autorização do Google expirou ou já foi usada. Tente conectar novamente.",
+    "OAUTH_EXCHANGE_FAILED": "Não foi possível conectar sua conta do Google. Tente novamente.",
+    "INVALID_TIMEZONE": "Informe um fuso horário válido.",
+    "INVALID_REMINDER_INTERVAL": "Informe um lembrete entre 0 e 40.320 minutos.",
+    "CONSENT_VERSION_MISMATCH": "Confira a versão atual do aviso antes de autorizar.",
+    "INVALID_REDIRECT_URI": "Endereço de retorno inválido para conexão com o Google.",
 }
 
 

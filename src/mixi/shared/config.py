@@ -139,6 +139,77 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("maintenance_pass_timeout_sec", "MIXI_MAINTENANCE_PASS_TIMEOUT_SEC"),
     )
 
+    # Versioned pt-BR cloud-vision processing disclosure identifier (§6).
+    cloud_vision_consent_version: str = Field(
+        default="2026-12-pt-br-v1",
+        validation_alias=AliasChoices("cloud_vision_consent_version", "MIXI_CLOUD_VISION_CONSENT_VERSION"),
+    )
+
+    # Envelope encryption key ring for OAuth tokens and PKCE verifiers (§6).
+    token_encryption_active_key_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("token_encryption_active_key_id", "MIXI_TOKEN_ENCRYPTION_ACTIVE_KEY_ID"),
+    )
+    token_encryption_keys: str | None = Field(
+        default=None,
+        repr=False,
+        validation_alias=AliasChoices("token_encryption_keys", "MIXI_TOKEN_ENCRYPTION_KEYS"),
+    )
+
+    # Google OAuth2 PKCE and Calendar/Tasks API settings.
+    google_client_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("google_client_id", "MIXI_GOOGLE_CLIENT_ID"),
+    )
+    google_client_secret: str | None = Field(
+        default=None,
+        repr=False,
+        validation_alias=AliasChoices("google_client_secret", "MIXI_GOOGLE_CLIENT_SECRET"),
+    )
+    google_oauth_allowed_redirect_uris: tuple[str, ...] = Field(
+        default=(),
+        validation_alias=AliasChoices(
+            "google_oauth_allowed_redirect_uris",
+            "MIXI_GOOGLE_OAUTH_ALLOWED_REDIRECT_URIS",
+        ),
+    )
+    google_oauth_authorize_url: str = Field(
+        default="https://accounts.google.com/o/oauth2/v2/auth",
+        validation_alias=AliasChoices("google_oauth_authorize_url", "MIXI_GOOGLE_OAUTH_AUTHORIZE_URL"),
+    )
+    google_oauth_token_url: str = Field(
+        default="https://oauth2.googleapis.com/token",
+        validation_alias=AliasChoices("google_oauth_token_url", "MIXI_GOOGLE_OAUTH_TOKEN_URL"),
+    )
+    google_oauth_revoke_url: str = Field(
+        default="https://oauth2.googleapis.com/revoke",
+        validation_alias=AliasChoices("google_oauth_revoke_url", "MIXI_GOOGLE_OAUTH_REVOKE_URL"),
+    )
+    google_oauth_userinfo_url: str = Field(
+        default="https://openidconnect.googleapis.com/v1/userinfo",
+        validation_alias=AliasChoices("google_oauth_userinfo_url", "MIXI_GOOGLE_OAUTH_USERINFO_URL"),
+    )
+    google_oauth_state_ttl_sec: int = Field(
+        default=600,
+        ge=60,
+        le=3600,
+        validation_alias=AliasChoices("google_oauth_state_ttl_sec", "MIXI_GOOGLE_OAUTH_STATE_TTL_SEC"),
+    )
+    google_calendar_api_base_url: str = Field(
+        default="https://www.googleapis.com/calendar/v3",
+        validation_alias=AliasChoices("google_calendar_api_base_url", "MIXI_GOOGLE_CALENDAR_API_BASE_URL"),
+    )
+    google_tasks_api_base_url: str = Field(
+        default="https://tasks.googleapis.com/tasks/v1",
+        validation_alias=AliasChoices("google_tasks_api_base_url", "MIXI_GOOGLE_TASKS_API_BASE_URL"),
+    )
+    google_http_timeout_sec: float = Field(
+        default=10.0,
+        gt=0.0,
+        le=60.0,
+        validation_alias=AliasChoices("google_http_timeout_sec", "MIXI_GOOGLE_HTTP_TIMEOUT_SEC"),
+    )
+
 
 def is_owner_or_privileged_username(username: str) -> bool:
     """Return True if a database role name looks like an owner, admin, or migration identity."""

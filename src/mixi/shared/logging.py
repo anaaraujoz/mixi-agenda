@@ -14,6 +14,14 @@ _SENSITIVE_ATTR_NAMES = frozenset(
         "access_token",
         "refresh_token",
         "oauth_token",
+        "oauth_code",
+        "oauth_state",
+        "code_verifier",
+        "client_secret",
+        "encryption_key",
+        "token_encryption_keys",
+        "encrypted_access_token",
+        "encrypted_refresh_token",
         "id_token",
         "jwt",
         "token",
@@ -46,6 +54,7 @@ _SENSITIVE_ATTR_NAMES = frozenset(
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\b")
 _GOOGLE_TOKEN_RE = re.compile(r"\bya29\.[A-Za-z0-9\-._]+\b")
+_GOOGLE_REFRESH_TOKEN_RE = re.compile(r"\b1//[A-Za-z0-9\-._~+/]+\b")
 _DSN_PW_RE = re.compile(r"(?i)(postgres(?:ql)?(?:\+[a-z0-9_]+)?://[^:/\s]+:)[^@\s]+(@)")
 _DATA_URL_RE = re.compile(r"(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
 _RECEIPT_RE = re.compile(r"\bMII[A-Za-z0-9+/=_-]{12,}\b")
@@ -56,6 +65,7 @@ def redact_text(value: str) -> str:
     text = _BEARER_RE.sub(f"Bearer {REDACTED}", value)
     text = _JWT_RE.sub(REDACTED, text)
     text = _GOOGLE_TOKEN_RE.sub(REDACTED, text)
+    text = _GOOGLE_REFRESH_TOKEN_RE.sub(REDACTED, text)
     text = _DSN_PW_RE.sub(rf"\1{REDACTED}\2", text)
     text = _DATA_URL_RE.sub(f"data:image/{REDACTED}", text)
     text = _RECEIPT_RE.sub(REDACTED, text)
@@ -146,7 +156,7 @@ def configure_logging(level: int = logging.INFO) -> logging.Logger:
     logger.setLevel(level)
     if not logger.hasHandlers():
         logger.addHandler(logging.StreamHandler())
-    for name in ("mixi", "sqlalchemy", "uvicorn", "uvicorn.error", "uvicorn.access"):
+    for name in ("mixi", "sqlalchemy", "uvicorn", "uvicorn.error", "uvicorn.access", "httpx", "httpcore"):
         parent = logging.getLogger(name)
         if not any(isinstance(h, _PropagationGuard) for h in parent.handlers):
             parent.addHandler(_PropagationGuard())

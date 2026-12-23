@@ -153,15 +153,16 @@ async def test_pkce_oauth_start_exchange_single_use_expiry_and_isolation(
 
                 # DB stores only hashed state and encrypted verifier.
                 expected_hash = hashlib.sha256(raw_state.encode("utf-8")).hexdigest()
-                row = (
-                    await session.execute(
-                        text(
-                            "SELECT state_hash, code_verifier_encrypted, encryption_key_id "
-                            "FROM planning.oauth_attempts WHERE state_hash = :h"
-                        ),
-                        {"h": expected_hash},
-                    )
-                ).mappings().one()
+                async with session.begin():
+                    row = (
+                        await session.execute(
+                            text(
+                                "SELECT state_hash, code_verifier_encrypted, encryption_key_id "
+                                "FROM planning.oauth_attempts WHERE state_hash = :h"
+                            ),
+                            {"h": expected_hash},
+                        )
+                    ).mappings().one()
                 assert row["state_hash"] != raw_state
                 assert row["encryption_key_id"] == "k1"
 
@@ -199,15 +200,16 @@ async def test_pkce_oauth_start_exchange_single_use_expiry_and_isolation(
                 assert len(captured_verifiers) == 1
                 assert _pkce_challenge(captured_verifiers[0]) == code_challenge
 
-                conn_row = (
-                    await session.execute(
-                        text(
-                            "SELECT google_account_sub, encrypted_access_token, encrypted_refresh_token, "
-                            "encryption_key_id, status FROM planning.google_connections WHERE id = :cid"
-                        ),
-                        {"cid": exchanged.connection_id},
-                    )
-                ).mappings().one()
+                async with session.begin():
+                    conn_row = (
+                        await session.execute(
+                            text(
+                                "SELECT google_account_sub, encrypted_access_token, encrypted_refresh_token, "
+                                "encryption_key_id, status FROM planning.google_connections WHERE id = :cid"
+                            ),
+                            {"cid": exchanged.connection_id},
+                        )
+                    ).mappings().one()
                 assert conn_row["google_account_sub"] == "google-sub-alice"
                 assert conn_row["encryption_key_id"] == "k1"
                 assert b"CANARY_ACCESS_001" not in bytes(conn_row["encrypted_access_token"])
@@ -409,10 +411,11 @@ async def test_refresh_revocation_concurrency_and_zero_secret_leakage(
                         await service.get_valid_access_token(user_id, ex.connection_id)
                 assert "CANARY_" not in str(exc_info.value)
                 assert "CANARY_" not in caplog.text
-                status_after = await session.scalar(
-                    text("SELECT status FROM planning.google_connections WHERE id = :cid"),
-                    {"cid": ex.connection_id},
-                )
+                async with session.begin():
+                    status_after = await session.scalar(
+                        text("SELECT status FROM planning.google_connections WHERE id = :cid"),
+                        {"cid": ex.connection_id},
+                    )
                 assert status_after == "reauth_required"
 
                 # Reconnect then simulate concurrent revoke during in-flight refresh.
@@ -424,10 +427,11 @@ async def test_refresh_revocation_concurrency_and_zero_secret_leakage(
                 refresh_mode["mode"] = "revoke_during_refresh"
                 with pytest.raises(GoogleReauthRequiredError):
                     await service.get_valid_access_token(user_id, ex2.connection_id)
-                status_revoked = await session.scalar(
-                    text("SELECT status FROM planning.google_connections WHERE id = :cid"),
-                    {"cid": ex2.connection_id},
-                )
+                async with session.begin():
+                    status_revoked = await session.scalar(
+                        text("SELECT status FROM planning.google_connections WHERE id = :cid"),
+                        {"cid": ex2.connection_id},
+                    )
                 assert status_revoked == "revoked"
 
                 # Explicit revoke wipes DB tokens and calls remote revoke endpoint.
