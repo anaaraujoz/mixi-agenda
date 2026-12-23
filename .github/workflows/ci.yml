@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main, prod]
+  pull_request:
+    branches: [main, prod]
+  workflow_dispatch:
+
+jobs:
+  test-and-boundaries:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: mixi_ci_local_only
+          POSTGRES_DB: mixi_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d mixi_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      MIXI_TEST_ADMIN_DSN: postgresql://postgres:mixi_ci_local_only@127.0.0.1:5432/mixi_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install locked dependencies
+        run: uv sync --frozen
+      - name: Enforce module import boundaries
+        run: uv run lint-imports
+      - name: Run pytest suite against isolated Postgres 17
+        run: uv run pytest
+
+  packaging-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Verify uv.lock is up to date
+        run: uv lock --check
+      - name: Verify Linux arm64 Python 3.14 production wheels
+        run: |
+          uv export --frozen --no-dev --no-hashes --no-emit-project --format requirements-txt -o /tmp/mixi-prod-reqs.txt
+          uv pip install --dry-run --python-platform aarch64-unknown-linux-gnu --python-version 3.14 --only-binary :all: -r /tmp/mixi-prod-reqs.txt
+      - name: Stage Neon bundle and run isolated smoke-import
+        run: |
+          uv sync --frozen
+          uv run python deploy/neon/stage.py --smoke-import
+
+  verify-protected-deployment:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [test-and-boundaries, packaging-arm64]
+    runs-on: ubuntu-latest
+    environment: neon-ohio-synthetic-verify
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Validate restricted branch environment overrides (no secrets printed)
+        run: |
+          uv sync --frozen
+          uv run python -c "import os; from mixi.shared.config import validate_deployment_environment; validate_deployment_environment(os.environ, require_tls=True, require_pooled=True); print('ENV_POLICY_OK')"

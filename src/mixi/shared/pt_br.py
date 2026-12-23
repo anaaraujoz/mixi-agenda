@@ -17,6 +17,17 @@ _MESSAGES = {
     "PRICE_CHANGED": "O preço mudou. Confira o novo valor.",
     "TERMS_CHANGED": "Confira as novas condições da compra.",
     "INSUFFICIENT_BALANCE": "Você não tem créditos suficientes.",
+    "UNAUTHORIZED": "Faça login novamente para continuar.",
+    "FORBIDDEN": "Você não tem permissão para realizar esta ação.",
+    "NOT_FOUND": "Item não encontrado.",
+    "INTERNAL_ERROR": "Não foi possível concluir a ação.",
+    "SERVICE_UNAVAILABLE": "Serviço temporariamente indisponível. Tente novamente em instantes.",
+    "UPSTREAM_UNAVAILABLE": "Não foi possível processar a solicitação agora. Tente novamente mais tarde.",
+    "IDEMPOTENCY_KEY_REUSED": "Esta confirmação já foi usada com outros dados. Tente novamente.",
+    "PROPOSAL_ALREADY_CLAIMED": "Esta alteração já está sendo processada.",
+    "STALE_REVISION": "Os dados mudaram. Atualize a tela e tente novamente.",
+    "ALREADY_FINALIZED": "Esta revisão já foi finalizada.",
+    "SESSION_EXPIRED": "A sessão de leitura expirou. Envie uma nova foto.",
 }
 
 

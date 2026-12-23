@@ -1,0 +1,237 @@
+"""Application settings and Neon Ohio deployment safety validation."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Literal
+from urllib.parse import parse_qs, urlparse
+
+from pydantic import AliasChoices, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PRIVILEGED_USERS = frozenset(
+    {
+        "postgres",
+        "neondb_owner",
+        "neon_superuser",
+        "mixi_migration_role",
+        "admin",
+        "superuser",
+        "root",
+    }
+)
+_TLS_MODES = frozenset({"require", "verify-ca", "verify-full"})
+
+
+class DeploymentConfigError(ValueError):
+    """Raised when deployment environment or DSN configuration violates safety rules.
+
+    Messages never include raw DSNs, passwords, tokens, or secret values.
+    """
+
+
+class Settings(BaseSettings):
+    """Runtime configuration loaded from environment variables."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="MIXI_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        populate_by_name=True,
+    )
+
+    environment: str = Field(
+        default="development",
+        validation_alias=AliasChoices("environment", "MIXI_ENVIRONMENT"),
+    )
+    neon_branch_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("neon_branch_id", "NEON_BRANCH_ID", "MIXI_NEON_BRANCH_ID"),
+    )
+    expected_neon_branch_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("expected_neon_branch_id", "MIXI_EXPECTED_NEON_BRANCH_ID"),
+    )
+
+    planning_dsn: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("planning_dsn", "MIXI_PLANNING_DSN"),
+    )
+    economy_dsn: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("economy_dsn", "MIXI_ECONOMY_DSN"),
+    )
+    relay_dsn: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("relay_dsn", "MIXI_RELAY_DSN"),
+    )
+    require_tls: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("require_tls", "MIXI_REQUIRE_TLS"),
+    )
+    require_pooled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("require_pooled", "MIXI_REQUIRE_POOLED"),
+    )
+    db_pool_size: int = Field(default=2, ge=1, le=20)
+    db_max_overflow: int = Field(default=3, ge=0, le=20)
+    db_pool_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
+
+    # SQL parameter logging is permanently disabled to protect journal data (§6).
+    sql_echo: Literal[False] = False
+
+    jwt_secret: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("jwt_secret", "MIXI_JWT_SECRET"),
+    )
+    jwt_algorithms: tuple[str, ...] = ("HS256",)
+
+    # Live photo processing starts disabled independent of Gateway availability (§6).
+    scan_live_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("scan_live_enabled", "MIXI_SCAN_LIVE_ENABLED"),
+    )
+    neon_ai_gateway_base_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "neon_ai_gateway_base_url",
+            "NEON_AI_GATEWAY_BASE_URL",
+            "MIXI_NEON_AI_GATEWAY_BASE_URL",
+        ),
+    )
+    neon_ai_gateway_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "neon_ai_gateway_token",
+            "NEON_AI_GATEWAY_TOKEN",
+            "MIXI_NEON_AI_GATEWAY_TOKEN",
+        ),
+    )
+
+    # Scheduled maintenance endpoint starts disabled until hosted trigger binding is verified.
+    maintenance_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("maintenance_enabled", "MIXI_MAINTENANCE_ENABLED"),
+    )
+    maintenance_trusted_ingress: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "maintenance_trusted_ingress", "MIXI_MAINTENANCE_TRUSTED_INGRESS"
+        ),
+    )
+    maintenance_trigger_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("maintenance_trigger_id", "MIXI_MAINTENANCE_TRIGGER_ID"),
+    )
+    maintenance_pass_timeout_sec: float = Field(
+        default=20.0,
+        gt=0.0,
+        le=300.0,
+        validation_alias=AliasChoices(
+            "maintenance_pass_timeout_sec", "MIXI_MAINTENANCE_PASS_TIMEOUT_SEC"
+        ),
+    )
+
+
+def is_owner_or_privileged_username(username: str) -> bool:
+    """Return True if a database role name looks like an owner, admin, or migration identity."""
+    normalized = username.strip().lower()
+    if not normalized:
+        return True
+    if normalized in _PRIVILEGED_USERS:
+        return True
+    return normalized.endswith("_owner") or normalized.endswith("_admin")
+
+
+def validate_runtime_dsn(
+    var_name: str,
+    dsn: str | None,
+    *,
+    expected_role: str | None = None,
+    require_tls: bool = True,
+    require_pooled: bool = True,
+) -> None:
+    """Validate a runtime PostgreSQL DSN without ever emitting credentials in error text."""
+    if not dsn or not dsn.strip():
+        raise DeploymentConfigError(f"{var_name} is required.")
+
+    parsed = urlparse(dsn)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"postgres", "postgresql", "postgresql+asyncpg", "postgresql+psycopg"}:
+        raise DeploymentConfigError(f"{var_name} must use a PostgreSQL URI scheme.")
+
+    username = parsed.username or ""
+    if is_owner_or_privileged_username(username):
+        raise DeploymentConfigError(
+            f"{var_name} must not use an owner, admin, or migration database identity."
+        )
+
+    if expected_role is not None and username != expected_role:
+        raise DeploymentConfigError(f"{var_name} does not match expected restricted role.")
+
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise DeploymentConfigError(f"{var_name} must specify a database host.")
+
+    if require_pooled and "pooler" not in host:
+        raise DeploymentConfigError(f"{var_name} must use a pooled database endpoint.")
+
+    if require_tls:
+        params = parse_qs(parsed.query)
+        ssl_values = [v.strip().lower() for v in params.get("sslmode", [])]
+        if not ssl_values or ssl_values[0] not in _TLS_MODES:
+            raise DeploymentConfigError(f"{var_name} must enforce TLS (sslmode=require or stronger).")
+
+
+def validate_deployment_environment(
+    env: Mapping[str, str],
+    *,
+    require_tls: bool = True,
+    require_pooled: bool = True,
+) -> None:
+    """Validate effective Neon Function environment overrides before promotion."""
+    branch_id = (env.get("NEON_BRANCH_ID") or "").strip()
+    expected_branch = (env.get("MIXI_EXPECTED_NEON_BRANCH_ID") or "").strip()
+    if not branch_id or not expected_branch:
+        raise DeploymentConfigError(
+            "Both NEON_BRANCH_ID and MIXI_EXPECTED_NEON_BRANCH_ID must be set."
+        )
+    if branch_id != expected_branch:
+        raise DeploymentConfigError("NEON_BRANCH_ID does not match expected branch.")
+
+    # Neon injects owner DATABASE_URL and DATABASE_URL_UNPOOLED by default; both must be overridden.
+    for injected_var in ("DATABASE_URL", "DATABASE_URL_UNPOOLED"):
+        validate_runtime_dsn(
+            injected_var,
+            env.get(injected_var),
+            expected_role=None,
+            require_tls=require_tls,
+            require_pooled=False,
+        )
+
+    validate_runtime_dsn(
+        "MIXI_PLANNING_DSN",
+        env.get("MIXI_PLANNING_DSN"),
+        expected_role="mixi_planning_role",
+        require_tls=require_tls,
+        require_pooled=require_pooled,
+    )
+    validate_runtime_dsn(
+        "MIXI_ECONOMY_DSN",
+        env.get("MIXI_ECONOMY_DSN"),
+        expected_role="mixi_economy_role",
+        require_tls=require_tls,
+        require_pooled=require_pooled,
+    )
+    validate_runtime_dsn(
+        "MIXI_RELAY_DSN",
+        env.get("MIXI_RELAY_DSN"),
+        expected_role="mixi_outbox_relay_role",
+        require_tls=require_tls,
+        require_pooled=require_pooled,
+    )
+
+    jwt_secret = (env.get("MIXI_JWT_SECRET") or "").strip()
+    if len(jwt_secret) < 32:
+        raise DeploymentConfigError("MIXI_JWT_SECRET must be set to at least 32 characters.")

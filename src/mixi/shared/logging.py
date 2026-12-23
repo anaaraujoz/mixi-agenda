@@ -1,0 +1,139 @@
+"""Structured log redaction filter protecting tokens, receipts, images, and journal text (§6)."""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any
+
+REDACTED = "[REDACTED]"
+
+_SENSITIVE_ATTR_NAMES = frozenset(
+    {
+        "authorization",
+        "access_token",
+        "refresh_token",
+        "oauth_token",
+        "id_token",
+        "jwt",
+        "token",
+        "secret",
+        "password",
+        "dsn",
+        "database_url",
+        "payment_receipt",
+        "receipt",
+        "receipt_data",
+        "purchase_token",
+        "image",
+        "image_bytes",
+        "raw_image",
+        "photo_bytes",
+        "request_body",
+        "response_body",
+        "raw_response",
+        "provider_payload",
+        "provider_response",
+        "title",
+        "notes",
+        "extracted_text",
+        "extracted_page_json",
+        "journal_text",
+        "body",
+    }
+)
+
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\b")
+_GOOGLE_TOKEN_RE = re.compile(r"\bya29\.[A-Za-z0-9\-._]+\b")
+_DSN_PW_RE = re.compile(r"(?i)(postgres(?:ql)?(?:\+[a-z0-9_]+)?://[^:/\s]+:)[^@\s]+(@)")
+_DATA_URL_RE = re.compile(r"(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
+_RECEIPT_RE = re.compile(r"\bMII[A-Za-z0-9+/=_-]{12,}\b")
+
+
+def redact_text(value: str) -> str:
+    """Strip credentials, tokens, image data URLs, receipts, and DSN passwords from text."""
+    text = _BEARER_RE.sub(f"Bearer {REDACTED}", value)
+    text = _JWT_RE.sub(REDACTED, text)
+    text = _GOOGLE_TOKEN_RE.sub(REDACTED, text)
+    text = _DSN_PW_RE.sub(rf"\1{REDACTED}\2", text)
+    text = _DATA_URL_RE.sub(f"data:image/{REDACTED}", text)
+    text = _RECEIPT_RE.sub(REDACTED, text)
+    return text
+
+
+def redact_value(value: Any) -> Any:
+    """Recursively redact sensitive values inside log arguments and extra metadata."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return REDACTED
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {
+            k: (REDACTED if str(k).lower() in _SENSITIVE_ATTR_NAMES else redact_value(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, tuple):
+        return tuple(redact_value(v) for v in value)
+    if isinstance(value, list):
+        return [redact_value(v) for v in value]
+    return value
+
+
+class RedactingLogFilter(logging.Filter):
+    """Logging filter that strips sensitive payloads before records leave the process."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_text(record.msg)
+        elif isinstance(record.msg, (bytes, bytearray, memoryview)):
+            record.msg = REDACTED
+
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: (REDACTED if str(k).lower() in _SENSITIVE_ATTR_NAMES else redact_value(v))
+                    for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(redact_value(arg) for arg in record.args)
+            else:
+                record.args = redact_value(record.args)
+
+        for key in list(record.__dict__.keys()):
+            if key.lower() in _SENSITIVE_ATTR_NAMES:
+                record.__dict__[key] = REDACTED
+            elif key not in {
+                "name",
+                "msg",
+                "args",
+                "levelname",
+                "levelno",
+                "pathname",
+                "filename",
+                "module",
+                "exc_info",
+                "exc_text",
+                "stack_info",
+                "lineno",
+                "funcName",
+                "created",
+                "msecs",
+                "relativeCreated",
+                "thread",
+                "threadName",
+                "processName",
+                "process",
+                "taskName",
+            }:
+                record.__dict__[key] = redact_value(record.__dict__[key])
+        return True
+
+
+def configure_logging(level: int = logging.INFO) -> logging.Logger:
+    """Configure root JSON-safe Mixi logger with RedactingLogFilter attached."""
+    logger = logging.getLogger("mixi")
+    logger.setLevel(level)
+    if not any(isinstance(f, RedactingLogFilter) for f in logger.filters):
+        logger.addFilter(RedactingLogFilter())
+    return logger

@@ -63,7 +63,8 @@ def test_compose_app_mounts_allowlisted_routers_and_rejects_duplicates(monkeypat
     )
 
     app_single = app_composition.compose_app(enabled_routers=["fake_one"])
-    paths = {getattr(r, "path", "") for r in app_single.routes}
+    pairs = app_composition.iter_app_route_pairs(app_single)
+    paths = {path for _, path in pairs}
     assert "/api/v1/fake-a" in paths
     assert "/_internal/maintenance" not in paths
 
@@ -73,17 +74,12 @@ def test_compose_app_mounts_allowlisted_routers_and_rejects_duplicates(monkeypat
 
 async def test_main_app_composes_without_duplicates_and_mounts_hidden_maintenance():
     from mixi.main import app
+    from mixi.shared.app_composition import iter_app_route_pairs
 
     seen: set[tuple[str, str]] = set()
-    for route in app.routes:
-        methods = getattr(route, "methods", None) or set()
-        path = getattr(route, "path", "")
-        for method in methods:
-            if method in {"HEAD", "OPTIONS"}:
-                continue
-            key = (method, path)
-            assert key not in seen, f"Duplicate route detected: {key}"
-            seen.add(key)
+    for key in iter_app_route_pairs(app):
+        assert key not in seen, f"Duplicate route detected: {key}"
+        seen.add(key)
 
     assert ("POST", "/_internal/maintenance") in seen
     assert "/_internal/maintenance" not in app.openapi().get("paths", {})
