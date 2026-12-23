@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import zoneinfo
 from collections.abc import Callable
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, time
-from typing import AsyncIterator
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -29,9 +27,7 @@ _AVAILABLE_TIMEZONES = frozenset(zoneinfo.available_timezones())
 
 def validate_iana_timezone(value: str) -> str:
     """Validate and normalize an IANA timezone string."""
-    if not isinstance(value, str):
-        raise ValueError("INVALID_TIMEZONE")
-    normalized = value.strip()
+    normalized = value.strip() if isinstance(value, str) else ""
     if not normalized or normalized not in _AVAILABLE_TIMEZONES:
         raise ValueError("INVALID_TIMEZONE")
     try:
@@ -78,6 +74,7 @@ def _build_consent_snapshot(
     is_active = (
         granted_at is not None
         and revoked_at is None
+        and bool(current_consent_version.strip())
         and recorded_version == current_consent_version
     )
     return CloudVisionConsentSnapshot(
@@ -122,15 +119,6 @@ class UserSettingsService:
         self._current_consent_version = current_consent_version
         self._clock = clock or _utc_now
 
-    @asynccontextmanager
-    async def _transaction(self) -> AsyncIterator[None]:
-        if self._session.in_transaction():
-            async with self._session.begin_nested():
-                yield
-        else:
-            async with self._session.begin():
-                yield
-
     def _validate_patch(
         self, patch: UserSettingsPatch
     ) -> tuple[str | None, int | None, list[FieldError]]:
@@ -166,39 +154,50 @@ class UserSettingsService:
             else:
                 validated_reminder = raw_reminder
 
+        if patch.daily_paper_reminder_time is not None and patch.daily_paper_reminder_time.tzinfo is not None:
+            field_errors.append(
+                FieldError(field="daily_paper_reminder_time", code="INVALID_LOCAL_TIME")
+            )
+
         if "cloud_vision_consent" in fields_set:
             consent = patch.cloud_vision_consent
             if consent is None:
                 field_errors.append(
                     FieldError(field="cloud_vision_consent", code="VALIDATION_ERROR")
                 )
-            elif consent.active is True:
-                if (
-                    not consent.version
-                    or consent.version != self._current_consent_version
-                ):
-                    field_errors.append(
-                        FieldError(
-                            field="cloud_vision_consent",
-                            code="CONSENT_VERSION_MISMATCH",
-                        )
-                    )
+            elif consent.active and (
+                not consent.version or not consent.version.strip()
+                or consent.version != self._current_consent_version
+            ):
+                field_errors.append(
+                    FieldError(field="cloud_vision_consent", code="CONSENT_VERSION_MISMATCH")
+                )
 
         return validated_tz, validated_reminder, field_errors
 
     async def get_settings(self, user_id: UUID) -> UserSettingsSnapshot:
         """Return the account settings snapshot for an active user."""
-        async with self._transaction():
-            user_tz = await self._session.scalar(
-                select(User.timezone).where(User.id == user_id, User.status == "active")
-            )
-            if user_tz is None:
-                raise MixiAPIError(status_code=404, code="NOT_FOUND")
-            row = await self._session.scalar(
-                select(UserSettings)
-                .where(UserSettings.user_id == user_id)
+        async with self._session.begin():
+            # One statement gives both tables the same READ COMMITTED snapshot.
+            result = await self._session.execute(
+                select(User.timezone, UserSettings)
+                .outerjoin(UserSettings, UserSettings.user_id == User.id)
+                .where(User.id == user_id, User.status == "active")
                 .execution_options(populate_existing=True)
             )
+            pair = result.one_or_none()
+            if pair is None:
+                raise MixiAPIError(status_code=404, code="NOT_FOUND")
+            user_tz, row = pair
+            # Legacy/imported core rows may predate API validation. Do not guess
+            # a local day or prevent the user from repairing it with PATCH.
+            try:
+                user_tz = validate_iana_timezone(user_tz)
+            except ValueError:
+                raise MixiAPIError(
+                    status_code=500, code="INTERNAL_ERROR",
+                    field_errors=[FieldError(field="timezone", code="INVALID_TIMEZONE")],
+                ) from None
             return _build_settings_snapshot(
                 user_tz,
                 row,
@@ -218,7 +217,6 @@ class UserSettingsService:
             )
 
         fields_set = patch.model_fields_set
-        now = self._clock()
         needs_settings_write = bool(
             fields_set
             & {
@@ -228,13 +226,17 @@ class UserSettingsService:
             }
         )
 
-        async with self._transaction():
+        async with self._session.begin():
             current_tz = await self._session.scalar(
-                select(User.timezone).where(User.id == user_id, User.status == "active")
+                # Serialize even the first PATCH, when there is no settings row to lock.
+                select(User.timezone)
+                .where(User.id == user_id, User.status == "active")
+                .with_for_update(key_share=True)
             )
             if current_tz is None:
                 raise MixiAPIError(status_code=404, code="NOT_FOUND")
 
+            now = self._clock()
             if validated_tz is not None:
                 # Column-scoped grant on core.users permits updating only timezone and updated_at.
                 result = await self._session.execute(

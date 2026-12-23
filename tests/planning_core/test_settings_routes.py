@@ -6,9 +6,9 @@ import uuid
 from datetime import timedelta
 
 import psycopg
+from conftest import TEST_JWT_SECRET, make_jwt
 from httpx import ASGITransport, AsyncClient
 
-from conftest import TEST_JWT_SECRET, make_jwt
 from mixi.shared.app_composition import compose_app
 from mixi.shared.config import Settings
 
@@ -199,3 +199,42 @@ async def test_settings_validation_errors_stale_consent_and_unknown_key_redactio
             assert r_revoke.json()["timezone"] == "America/Sao_Paulo"
     finally:
         await app_v2.state.pools.dispose()
+
+
+async def test_local_time_and_consent_patch_are_atomic(migrated_db):
+    user = uuid.uuid4()
+    _insert_user(migrated_db["admin_dsn"], user)
+    app = _make_app(migrated_db, consent_version="v2")
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test", headers=_auth_header(user)
+        ) as client:
+            path = "/api/v1/settings"
+            for invalid in ("12:00Z", "08:00:00-03:00", 3600):
+                response = await client.patch(
+                    path,
+                    json={
+                        "timezone": "America/Manaus",
+                        "daily_paper_reminder_time": invalid,
+                    },
+                )
+                assert response.status_code == 422
+                error = response.json()["field_errors"][0]
+                assert error["field"] == "daily_paper_reminder_time"
+                assert "horário" in error["message"]
+            assert (await client.get(path)).json()["timezone"] == "UTC"
+
+            async def consent(**patch):
+                return await client.patch(path, json={"cloud_vision_consent": patch})
+
+            assert (await consent(active=True)).status_code == 422
+            revoked = (await consent(active=False, version="v1")).json()["cloud_vision_consent"]
+            assert revoked["revoked_at"] and revoked["granted_at"] is None
+            assert revoked["version"] is None and not revoked["active"]
+            assert (await consent(active=True, version="v2")).status_code == 200
+            revoked = (await consent(active=False, version="v1")).json()["cloud_vision_consent"]
+            assert revoked["granted_at"] and revoked["version"] == "v2"
+            granted = (await consent(active=True, version="v2")).json()["cloud_vision_consent"]
+            assert granted["active"] and granted["revoked_at"] is None
+    finally:
+        await app.state.pools.dispose()

@@ -15,6 +15,15 @@ _SENSITIVE_ATTR_NAMES = frozenset(
         "refresh_token",
         "oauth_token",
         "oauth_code",
+        "code",
+        "state",
+        "authorization_url",
+        "google_client_secret",
+        "mixi_google_client_secret",
+        "mixi_token_encryption_keys",
+        "synctoken",
+        "pagetoken",
+        "calendar_sync_token",
         "oauth_state",
         "code_verifier",
         "client_secret",
@@ -55,6 +64,12 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\b")
 _GOOGLE_TOKEN_RE = re.compile(r"\bya29\.[A-Za-z0-9\-._]+\b")
 _GOOGLE_REFRESH_TOKEN_RE = re.compile(r"\b1//[A-Za-z0-9\-._~+/]+\b")
+# Match form/query fields and quoted dictionary keys after logging interpolation.
+_OAUTH_FIELD_RE = re.compile(
+    r"""(?i)\b(?:(?:mixi_)?(?:google_client_secret|token_encryption_keys)|client_secret|"""
+    r"""code_verifier|(?:oauth_)?(?:code|state)|(?:refresh_|access_|id_)?token|"""
+    r"""syncToken|pageToken|authorization_url)["']?\s*[:=]\s*"""
+)
 _DSN_PW_RE = re.compile(r"(?i)(postgres(?:ql)?(?:\+[a-z0-9_]+)?://[^:/\s]+:)[^@\s]+(@)")
 _DATA_URL_RE = re.compile(r"(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
 _RECEIPT_RE = re.compile(r"\bMII[A-Za-z0-9+/=_-]{12,}\b")
@@ -69,7 +84,9 @@ def redact_text(value: str) -> str:
     text = _DSN_PW_RE.sub(rf"\1{REDACTED}\2", text)
     text = _DATA_URL_RE.sub(f"data:image/{REDACTED}", text)
     text = _RECEIPT_RE.sub(REDACTED, text)
-    return text
+    # The rest may contain a quoted value, multiple fields or an entire key ring.
+    match = _OAUTH_FIELD_RE.search(text)
+    return text[:match.end()] + REDACTED if match else text
 
 
 def redact_value(value: Any) -> Any:
@@ -98,9 +115,7 @@ class RedactingLogFilter(logging.Filter):
             record.exc_info = None
             record.exc_text = REDACTED
         record.stack_info = None
-        if isinstance(record.msg, str):
-            record.msg = redact_text(record.msg)
-        else:
+        if not isinstance(record.msg, str):
             record.msg = redact_value(record.msg)
 
         if record.args:
@@ -113,6 +128,17 @@ class RedactingLogFilter(logging.Filter):
                 record.args = tuple(redact_value(arg) for arg in record.args)
             else:
                 record.args = redact_value(record.args)
+
+        # Resolve positional placeholders before stripping named credentials. This
+        # also covers URL objects passed by httpx instead of plain strings.
+        if isinstance(record.msg, str):
+            try:
+                rendered = record.getMessage()
+            except (TypeError, ValueError, KeyError):
+                rendered = REDACTED
+            sanitized = redact_text(rendered)
+            if sanitized != rendered or rendered == REDACTED:
+                record.msg, record.args = sanitized, ()
 
         for key in list(record.__dict__.keys()):
             if key.lower() in _SENSITIVE_ATTR_NAMES:

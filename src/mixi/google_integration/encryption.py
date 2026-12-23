@@ -33,7 +33,7 @@ def _decode_key_bytes(raw_value: str) -> bytes:
     if missing_padding:
         padded += "=" * (4 - missing_padding)
     try:
-        key_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        key_bytes = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
     except (ValueError, UnicodeEncodeError):
         raise TokenEncryptionError("Token encryption key entry is invalid.") from None
     if len(key_bytes) != _KEY_LEN:
@@ -41,23 +41,32 @@ def _decode_key_bytes(raw_value: str) -> bytes:
     return key_bytes
 
 
+def _unique_keys(entries: list[tuple[str, object]]) -> dict[str, object]:
+    keys = dict(entries)
+    if len(keys) != len(entries):
+        raise TokenEncryptionError("Duplicate encryption key ID.")
+    return keys
+
+
+def _validate_key_id(value: str) -> None:
+    if not isinstance(value, str) or not value or value.strip() != value or not value.isprintable():
+        raise TokenEncryptionError("Invalid encryption key ID.")
+    if len(value.encode("utf-8")) > 255:
+        raise TokenEncryptionError("Encryption key ID exceeds maximum length.")
+
+
 class TokenEnvelopeCipher:
     """Envelope cipher wrapping a fresh 256-bit DEK per value with key-ID rotation."""
 
     def __init__(self, *, active_key_id: str, keys: Mapping[str, bytes]) -> None:
-        if not active_key_id or not active_key_id.strip():
-            raise TokenEncryptionError("Active encryption key ID is required.")
-        encoded_active = active_key_id.encode("utf-8")
-        if len(encoded_active) > 255:
-            raise TokenEncryptionError("Encryption key ID exceeds maximum length.")
+        _validate_key_id(active_key_id)
         if not keys:
             raise TokenEncryptionError("At least one encryption key is required.")
 
         validated: dict[str, bytes] = {}
         for key_id, key_bytes in keys.items():
-            if not key_id or len(key_id.encode("utf-8")) > 255:
-                raise TokenEncryptionError("Invalid encryption key ID.")
-            if len(key_bytes) != _KEY_LEN:
+            _validate_key_id(key_id)
+            if not isinstance(key_bytes, bytes) or len(key_bytes) != _KEY_LEN:
                 raise TokenEncryptionError("All encryption keys must be 32 bytes.")
             validated[key_id] = bytes(key_bytes)
 
@@ -79,8 +88,8 @@ class TokenEnvelopeCipher:
         if not active_key_id or not raw_keys:
             raise TokenEncryptionError("Token encryption configuration is missing.")
         try:
-            parsed = json.loads(raw_keys)
-        except json.JSONDecodeError:
+            parsed = json.loads(raw_keys, object_pairs_hook=_unique_keys)
+        except (ValueError, RecursionError):
             raise TokenEncryptionError("Token encryption key ring is invalid.") from None
         if not isinstance(parsed, dict):
             raise TokenEncryptionError("Token encryption key ring must be a JSON object.")

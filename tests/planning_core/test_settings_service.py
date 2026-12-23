@@ -325,3 +325,55 @@ async def test_settings_missing_user_returns_404(migrated_db: dict[str, str]):
             assert exc_info.value.code == "NOT_FOUND"
     finally:
         await pools.dispose()
+
+
+async def test_settings_owns_transaction_and_serializes_first_edits(migrated_db):
+    import asyncio
+
+    from sqlalchemy.exc import InvalidRequestError
+
+    from mixi.planning_core.settings_service import UserSettingsPatch, UserSettingsService
+
+    user = uuid.uuid4()
+    _insert_user(migrated_db["admin_dsn"], user)
+    pools = _make_pools(migrated_db)
+
+    async def edit(**fields):
+        async for session in pools.get_planning_session():
+            await UserSettingsService(session).update_settings(user, UserSettingsPatch(**fields))
+            assert not session.in_transaction()
+
+    try:
+        async for session in pools.get_planning_session():
+            service = UserSettingsService(session)
+            async with session.begin():
+                with pytest.raises(InvalidRequestError):
+                    await service.update_settings(user, UserSettingsPatch(timezone="America/Manaus"))
+        await asyncio.gather(
+            edit(default_appointment_reminder_minutes=7),
+            edit(daily_paper_reminder_time=time(10, 30)),
+        )
+        async for session in pools.get_planning_session():
+            snapshot = await UserSettingsService(session).get_settings(user)
+            assert snapshot.default_appointment_reminder_minutes == 7
+            assert snapshot.daily_paper_reminder_time == time(10, 30)
+    finally:
+        await pools.dispose()
+
+
+async def test_invalid_stored_zone_is_not_projected_and_can_be_repaired(migrated_db):
+    from mixi.planning_core.settings_service import UserSettingsPatch, UserSettingsService
+
+    user = uuid.uuid4()
+    _insert_user(migrated_db["admin_dsn"], user, tz="CANARY/Unknown")
+    pools = _make_pools(migrated_db)
+    try:
+        async for session in pools.get_planning_session():
+            service = UserSettingsService(session)
+            with pytest.raises(MixiAPIError) as error:
+                await service.get_settings(user)
+            assert "CANARY" not in str(error.value)
+            repaired = await service.update_settings(user, UserSettingsPatch(timezone="UTC"))
+            assert repaired.timezone == "UTC"
+    finally:
+        await pools.dispose()

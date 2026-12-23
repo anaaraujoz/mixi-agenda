@@ -406,9 +406,11 @@ async def test_refresh_revocation_concurrency_and_zero_secret_leakage(
                 # Invalid grant marks connection reauth_required and raises GoogleReauthRequiredError.
                 clock_now[0] = clock_now[0] + timedelta(hours=2)
                 refresh_mode["mode"] = "invalid_grant"
-                with caplog.at_level(logging.DEBUG, logger="mixi"):
-                    with pytest.raises(GoogleReauthRequiredError) as exc_info:
-                        await service.get_valid_access_token(user_id, ex.connection_id)
+                with (
+                    caplog.at_level(logging.DEBUG, logger="mixi"),
+                    pytest.raises(GoogleReauthRequiredError) as exc_info,
+                ):
+                    await service.get_valid_access_token(user_id, ex.connection_id)
                 assert "CANARY_" not in str(exc_info.value)
                 assert "CANARY_" not in caplog.text
                 async with session.begin():
@@ -444,5 +446,267 @@ async def test_refresh_revocation_concurrency_and_zero_secret_leakage(
                 assert len(revoked_calls) >= 1
                 with pytest.raises(GoogleReauthRequiredError):
                     await service.get_valid_access_token(user_id, ex3.connection_id)
+    finally:
+        await pools.dispose()
+
+
+def test_keyring_rejects_malformed_entries_without_exposing_material():
+    from mixi.google_integration.encryption import TokenEncryptionError, TokenEnvelopeCipher
+
+    encoded = base64.urlsafe_b64encode(b"CANARY__" * 4).decode()
+    settings = Settings(_env_file=None, token_encryption_active_key_id="key")
+    for value in (encoded, encoded.rstrip("=")):
+        settings.token_encryption_keys = '{"key":"' + value + '"}'
+        assert TokenEnvelopeCipher.from_settings(settings).active_key_id == "key"
+    for value in (
+        '{"key":"' + encoded + '!!!!"}',
+        '{"key":"' + encoded + '","key":"' + encoded + '"}',
+        '{"key":"YQ=="}',
+        '{"key":false}',
+        '{"key":"CANARY"',
+        "[]",
+        '{"key":"' + encoded + '"," ":"' + encoded + '"}',
+    ):
+        settings.token_encryption_keys = value
+        with pytest.raises(TokenEncryptionError) as exc:
+            TokenEnvelopeCipher.from_settings(settings)
+        assert encoded not in str(exc.value) and "CANARY" not in str(exc.value)
+
+
+def test_oauth_logs_redact_structured_and_formatted_values(caplog):
+    from mixi.google_integration.auth_service import OAuthExchangeRequest
+
+    configure_logging()
+    logger = logging.getLogger("mixi.google_integration")
+    logger.warning({"state": "CANARY_state", "code": "CANARY_code", "google_client_secret": "CANARY_key"})
+    logger.warning("code_verifier=%s", "CANARY_verifier")
+    logger.warning("%r", OAuthExchangeRequest(code="CANARY_code", state="CANARY_state", redirect_uri="a"))
+    logging.getLogger("httpx").warning("GET %s", httpx.URL("https://example.org/?syncToken=CANARY_sync"))
+    assert "CANARY" not in caplog.text
+
+
+@pytest.fixture
+async def oauth(migrated_db):
+    from mixi.google_integration.auth_service import GoogleAuthService
+
+    user = uuid.uuid4()
+    _insert_user(migrated_db["admin_dsn"], user)
+    settings = _make_settings(migrated_db)
+    pools = DatabasePools(settings)
+    redirect = "mixi://oauth/callback"
+    state = {
+        "sub": "a",
+        "now": datetime(2026, 12, 1, tzinfo=UTC),
+        "tokens": {"access_token": "access", "refresh_token": "refresh", "expires_in": 3600},
+        "revokes": [],
+        "refresh_hook": None,
+        "exchange_hook": None,
+    }
+
+    async def handler(request):
+        assert not session.in_transaction()
+        if str(request.url) == settings.google_oauth_userinfo_url:
+            return httpx.Response(200, json={"sub": state["sub"]})
+        form = parse_qs(request.content.decode())
+        if str(request.url) == settings.google_oauth_revoke_url:
+            state["revokes"].extend(form["token"])
+            return httpx.Response(200)
+        if form["grant_type"] == ["refresh_token"]:
+            assert form["refresh_token"] == ["refresh"]
+            return await state["refresh_hook"]()
+        if state["exchange_hook"]:
+            await state["exchange_hook"]()
+        return httpx.Response(200, json=state["tokens"])
+
+    async def connect():
+        start = await service.start_oauth(user, redirect)
+        return await service.exchange_code(
+            user, code="ok", state=_extract_state(start.authorization_url), redirect_uri=redirect
+        )
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            async for session in pools.get_planning_session():
+                service = GoogleAuthService(
+                    session,
+                    settings=settings,
+                    cipher=_make_cipher(),
+                    http_client=client,
+                    clock=lambda: state["now"],
+                )
+                yield service, user, connect, state
+    finally:
+        await pools.dispose()
+
+
+async def test_same_account_only_reuses_omitted_refresh_token(oauth):
+    service, user, connect, state = oauth
+    first = await connect()
+    del state["tokens"]["refresh_token"]
+    state["tokens"]["access_token"] = "new"
+    assert (await connect()).connection_id == first.connection_id
+    state["sub"] = "b"
+    with pytest.raises(MixiAPIError):
+        await connect()
+    assert await service.get_valid_access_token(user, first.connection_id) == "new"
+    await service.revoke_connection(user)
+    assert state["revokes"] == ["refresh"]
+    state["sub"] = "a"
+    with pytest.raises(MixiAPIError):
+        await connect()
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+async def test_reauth_and_revoked_account_changes(oauth, migrated_db, status):
+    from mixi.google_integration.auth_service import GoogleReauthRequiredError
+
+    service, user, connect, state = oauth
+    first = await connect()
+    state["now"] += timedelta(hours=2)
+
+    async def rejected():
+        return httpx.Response(status, json={"error": "invalid_grant"})
+
+    state["refresh_hook"] = rejected
+    with pytest.raises(GoogleReauthRequiredError):
+        await service.get_valid_access_token(user, first.connection_id)
+    with psycopg.connect(migrated_db["admin_dsn"]) as conn:
+        assert conn.execute(
+            "SELECT status FROM planning.google_connections WHERE id=%s", (first.connection_id,)
+        ).fetchone() == ("reauth_required",)
+    state["sub"] = "b"
+    second = await connect()
+    assert second.account_changed and second.connection_id != first.connection_id
+    await service.revoke_connection(user)
+    state["sub"] = "c"
+    third = await connect()
+    assert third.account_changed and third.connection_id != second.connection_id
+    for old in (first, second):
+        with pytest.raises(GoogleReauthRequiredError):
+            await service.get_valid_access_token(user, old.connection_id)
+
+
+@pytest.mark.parametrize("status", [200, 400])
+async def test_stale_refresh_cannot_replace_or_disable_reconnect(oauth, status):
+
+    service, user, connect, state = oauth
+    first = await connect()
+    state["now"] += timedelta(hours=2)
+
+    async def delayed_refresh():
+        state["tokens"]["access_token"] = "reconnected"
+        await connect()
+        return httpx.Response(status, json={"access_token": "stale", "expires_in": 3600})
+
+    state["refresh_hook"] = delayed_refresh
+    assert await service.get_valid_access_token(user, first.connection_id) == "reconnected"
+    assert await service.get_valid_access_token(user, first.connection_id) == "reconnected"
+
+
+async def test_disconnect_cancels_exchange_in_flight(oauth):
+    service, user, connect, state = oauth
+    state["exchange_hook"] = lambda: service.revoke_connection(user)
+    with pytest.raises(MixiAPIError) as error:
+        await connect()
+    assert error.value.code == "INVALID_STATE"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"access_token": "CANARY_á"},
+        {"expires_in": 10**30},
+        {"refresh_token": " "},
+        {"scope": "openid"},
+        {"token_type": "unexpected"},
+    ],
+)
+async def test_bad_token_response_is_safe(oauth, invalid):
+    _, _, connect, state = oauth
+    state["tokens"].update(invalid)
+    with pytest.raises(MixiAPIError) as error:
+        await connect()
+    assert error.value.code == "OAUTH_EXCHANGE_FAILED"
+    assert "CANARY" not in str(error.value)
+
+
+async def test_purpose_and_subject_bound_tokens_and_revoke_fallback(oauth, migrated_db):
+    from mixi.google_integration.auth_service import GoogleReauthRequiredError
+
+    service, user, connect, state = oauth
+    cid = (await connect()).connection_id
+    with psycopg.connect(migrated_db["admin_dsn"], autocommit=True) as db:
+        db.execute("UPDATE planning.google_connections SET google_account_sub='other' WHERE id=%s", (cid,))
+        with pytest.raises(GoogleReauthRequiredError):
+            await service.get_valid_access_token(user, cid)
+        db.execute(
+            "UPDATE planning.google_connections SET google_account_sub='a', "
+            "encrypted_access_token=encrypted_refresh_token, encrypted_refresh_token=encrypted_access_token "
+            "WHERE id=%s",
+            (cid,),
+        )
+        with pytest.raises(GoogleReauthRequiredError):
+            await service.get_valid_access_token(user, cid)
+        db.execute(
+            "UPDATE planning.google_connections SET encrypted_access_token=encrypted_refresh_token, "
+            "encrypted_refresh_token='' WHERE id=%s",
+            (cid,),
+        )
+        await service.revoke_connection(user)
+        assert state["revokes"] == ["access"]
+        assert db.execute(
+            "SELECT status, encrypted_access_token, encrypted_refresh_token "
+            "FROM planning.google_connections WHERE id=%s",
+            (cid,),
+        ).fetchone() == ("revoked", b"", b"")
+
+
+async def test_parallel_first_exchanges_leave_only_one_account(migrated_db):
+    import asyncio
+
+    from mixi.google_integration.auth_service import GoogleAuthService
+
+    user = uuid.uuid4()
+    _insert_user(migrated_db["admin_dsn"], user)
+    settings = _make_settings(migrated_db)
+    pools = DatabasePools(settings)
+    cipher = _make_cipher()
+    ready = asyncio.Barrier(2)
+
+    async def connect(sub):
+        async def handler(request):
+            if str(request.url) == settings.google_oauth_userinfo_url:
+                await ready.wait()
+                return httpx.Response(200, json={"sub": sub})
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": sub,
+                    "refresh_token": "refresh",
+                    "expires_in": 3600,
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            async for session in pools.get_planning_session():
+                service = GoogleAuthService(session, settings=settings, cipher=cipher, http_client=client)
+                uri = "mixi://oauth/callback"
+                start = await service.start_oauth(user, uri)
+                result = await service.exchange_code(
+                    user,
+                    code="ok",
+                    state=_extract_state(start.authorization_url),
+                    redirect_uri=uri,
+                )
+        return result
+
+    try:
+        async with asyncio.timeout(15):
+            outcomes = await asyncio.gather(connect("a"), connect("b"))
+        assert sorted(r.account_changed for r in outcomes) == [False, True]
+        with psycopg.connect(migrated_db["admin_dsn"]) as db:
+            assert db.execute(
+                "SELECT status FROM planning.google_connections WHERE user_id=%s ORDER BY status", (user,)
+            ).fetchall() == [("connected",), ("revoked",)]
     finally:
         await pools.dispose()

@@ -9,9 +9,9 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import psycopg
+from conftest import TEST_JWT_SECRET, make_jwt
 from httpx import ASGITransport, AsyncClient
 
-from conftest import TEST_JWT_SECRET, make_jwt
 from mixi.shared.app_composition import compose_app
 from mixi.shared.config import Settings
 
@@ -236,5 +236,56 @@ async def test_oauth_http_flow_account_change_isolation_and_error_redaction(
                         (uuid.UUID(r_ex2.json()["connection_id"]),),
                     ).fetchone()
                 assert status_a_after == ("revoked",)
+        finally:
+            await app.state.pools.dispose()
+
+
+async def test_redirects_require_exact_safe_registration_and_state(migrated_db):
+    user = uuid.uuid4()
+    _insert_user(migrated_db["admin_dsn"], user)
+
+    def no_http(request):
+        raise AssertionError("Unexpected request")
+
+    async with AsyncClient(transport=httpx.MockTransport(no_http)) as google:
+        app = _make_app(migrated_db, google)
+        settings = app.state.settings
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test", headers=_auth_header(user)
+            ) as client:
+                path = "/api/v1/google/oauth/"
+                for uri in (
+                    "https://[bad",
+                    "https://host:invalid",
+                    "javascript:alert(1)",
+                    "https://user@host/cb",
+                    "http://example.org/",
+                    "mixi://oauth/callback#",
+                ):
+                    settings.google_oauth_allowed_redirect_uris = (uri,)
+                    response = await client.post(path + "start", json={"redirect_uri": uri})
+                    assert response.status_code == 422
+                    assert response.json()["field_errors"][0]["code"] == "INVALID_REDIRECT_URI"
+                settings.google_oauth_allowed_redirect_uris = ()
+                assert (
+                    await client.post(path + "start", json={"redirect_uri": "https://other.example"})
+                ).status_code == 422
+                uri = "mixi://oauth/callback"
+                settings.google_oauth_allowed_redirect_uris = (uri,)
+                response = await client.post(path + "start", json={"redirect_uri": uri})
+                state = _extract_state(response.json()["authorization_url"])
+                for redirect, token in ((uri + " ", state), (uri, " " + state), (uri, state)):
+                    if redirect == uri and token == state:
+                        settings.google_oauth_allowed_redirect_uris = ()
+                    result = await client.post(
+                        path + "exchange",
+                        json={
+                            "code": "a",
+                            "state": token,
+                            "redirect_uri": redirect,
+                        },
+                    )
+                    assert result.status_code == 400 and result.json()["code"] == "INVALID_STATE"
         finally:
             await app.state.pools.dispose()

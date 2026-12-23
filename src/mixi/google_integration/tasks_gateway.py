@@ -38,11 +38,15 @@ def parse_google_task_due(raw_due: str | None) -> date | None:
     """Parse Google Tasks RFC 3339 due date strictly by calendar day, ignoring time/offset."""
     if raw_due is None or not isinstance(raw_due, str):
         return None
-    match = _DUE_DATE_PREFIX_RE.match(raw_due.strip())
+    raw_due = raw_due.strip()
+    match = _DUE_DATE_PREFIX_RE.match(raw_due)
     if match is None:
         return None
     try:
-        return date.fromisoformat(match.group(1))
+        if len(raw_due) == 10:
+            return date.fromisoformat(raw_due)
+        parsed = datetime.fromisoformat(raw_due)
+        return parsed.date() if parsed.tzinfo is not None else None
     except ValueError:
         return None
 
@@ -121,6 +125,7 @@ class AmbiguousTaskCreateItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     title: str
+    notes: str | None = None
     due_date: date | None = None
     is_completed: bool = False
     confirmed_at: datetime
@@ -140,16 +145,27 @@ class ReconciliationOutcome(BaseModel):
 
 
 def _parse_task_item(raw: dict[str, Any]) -> GoogleTaskItem:
+    external_id = raw.get("id")
+    due = parse_google_task_due(raw.get("due"))
+    updated = _parse_rfc3339(raw.get("updated"))
+    if (
+        not isinstance(external_id, str) or not external_id.strip()
+        or (raw.get("due") is not None and due is None)
+        or (raw.get("updated") is not None and updated is None)
+        or (raw.get("notes") is not None and not isinstance(raw["notes"], str))
+        or raw.get("status", "needsAction") not in ("completed", "needsAction")
+    ):
+        raise GoogleUpstreamError(retryable=True)
     return GoogleTaskItem(
-        external_id=str(raw.get("id", "")),
+        external_id=external_id,
         external_etag=raw.get("etag") if isinstance(raw.get("etag"), str) else None,
         title=raw.get("title") if isinstance(raw.get("title"), str) else "",
         notes=raw.get("notes") if isinstance(raw.get("notes"), str) else None,
-        due_date=parse_google_task_due(raw.get("due")),
+        due_date=due,
         is_completed=raw.get("status") == "completed",
         deleted=bool(raw.get("deleted", False)),
         hidden=bool(raw.get("hidden", False)),
-        updated_at=_parse_rfc3339(raw.get("updated")),
+        updated_at=updated,
     )
 
 
@@ -221,20 +237,19 @@ class GoogleTasksGateway:
 
         try:
             payload = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise GoogleUpstreamError(retryable=True) from None
 
-        items = payload.get("items") if isinstance(payload, dict) else None
-        tasks = [
-            _parse_task_item(item)
-            for item in (items or [])
-            if isinstance(item, dict) and item.get("id")
-        ]
-        next_token = payload.get("nextPageToken") if isinstance(payload, dict) else None
-        return TasksListResult(
-            tasks=tasks,
-            next_page_token=next_token if isinstance(next_token, str) and next_token else None,
-        )
+        if not isinstance(payload, dict):
+            raise GoogleUpstreamError(retryable=True)
+        items = payload.get("items", [])
+        next_token = payload.get("nextPageToken")
+        if (
+            not isinstance(items, list) or any(not isinstance(item, dict) for item in items)
+            or (next_token is not None and (not isinstance(next_token, str) or not next_token.strip()))
+        ):
+            raise GoogleUpstreamError(retryable=True)
+        return TasksListResult(tasks=[_parse_task_item(item) for item in items], next_page_token=next_token)
 
     async def create_task(
         self,
@@ -264,23 +279,25 @@ class GoogleTasksGateway:
                 timeout=self._timeout_sec,
                 follow_redirects=False,
             )
-        except (httpx.TimeoutException, httpx.TransportError):
+        except httpx.HTTPError:
             raise TaskCreateOutcomeUnknownError("Google Tasks insert outcome is unknown.") from None
 
         if response.status_code == 401:
             raise GoogleReauthRequiredError()
-        if response.status_code in {502, 503, 504}:
+        if response.status_code >= 500 or response.status_code == 408 or (
+            response.is_success and response.status_code not in {200, 201}
+        ):
             raise TaskCreateOutcomeUnknownError("Google Tasks insert outcome is unknown.")
         if response.status_code not in {200, 201}:
-            raise GoogleUpstreamError(retryable=response.status_code == 429 or response.status_code >= 500)
+            raise GoogleUpstreamError(retryable=response.status_code == 429)
 
         try:
             data = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise TaskCreateOutcomeUnknownError("Google Tasks insert returned malformed JSON.") from None
 
         external_id = data.get("id") if isinstance(data, dict) else None
-        if not isinstance(external_id, str) or not external_id:
+        if not isinstance(external_id, str) or not external_id.strip():
             raise TaskCreateOutcomeUnknownError("Google Tasks insert omitted task identifier.")
 
         return RemoteSyncResult(
@@ -334,11 +351,13 @@ class GoogleTasksGateway:
 
         try:
             data = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise GoogleUpstreamError(retryable=True) from None
 
+        if not isinstance(data, dict) or data.get("id") != external_id:
+            raise GoogleUpstreamError(retryable=True)
         return RemoteSyncResult(
-            external_id=str(data.get("id") or external_id),
+            external_id=external_id,
             external_etag=data.get("etag") if isinstance(data.get("etag"), str) else None,
             updated_at=_parse_rfc3339(data.get("updated")),
         )
@@ -352,7 +371,15 @@ class GoogleTasksGateway:
         max_pages: int = 10,
     ) -> ReconciliationOutcome:
         """Bounded read-only reconciliation for tasks.insert; never issues a POST."""
-        updated_min = item.confirmed_at - timedelta(seconds=clock_skew_seconds)
+        if type(max_pages) is not int or max_pages < 1:
+            raise ValueError("Expected a positive page limit.")
+        if type(clock_skew_seconds) is not int or clock_skew_seconds < 0:
+            raise ValueError("Expected a nonnegative clock skew.")
+        confirmed = item.confirmed_at
+        if confirmed.tzinfo is None:
+            confirmed = confirmed.replace(tzinfo=UTC)
+        updated_min = confirmed.astimezone(UTC) - timedelta(seconds=clock_skew_seconds)
+        target_notes = unicodedata.normalize("NFC", item.notes or "")
         target_title = _matching_title(item.title)
         matches: list[GoogleTaskItem] = []
         page_token: str | None = None
@@ -376,6 +403,8 @@ class GoogleTasksGateway:
                     _matching_title(task.title) == target_title
                     and task.due_date == item.due_date
                     and task.is_completed == item.is_completed
+                    and unicodedata.normalize("NFC", task.notes or "") == target_notes
+                    and (task.updated_at is None or task.updated_at >= updated_min)
                 ):
                     matches.append(task)
 

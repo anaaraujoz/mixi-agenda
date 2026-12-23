@@ -30,6 +30,7 @@ _MESSAGES = {
     "SESSION_EXPIRED": "A sessão de leitura expirou. Envie uma nova foto.",
     "INVALID_STATE": "A autorização do Google expirou ou já foi usada. Tente conectar novamente.",
     "OAUTH_EXCHANGE_FAILED": "Não foi possível conectar sua conta do Google. Tente novamente.",
+    "INVALID_LOCAL_TIME": "Informe o horário local sem fuso horário.",
     "INVALID_TIMEZONE": "Informe um fuso horário válido.",
     "INVALID_REMINDER_INTERVAL": "Informe um lembrete entre 0 e 40.320 minutos.",
     "CONSENT_VERSION_MISMATCH": "Confira a versão atual do aviso antes de autorizar.",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
@@ -150,8 +151,10 @@ def _extract_reminder_minutes(raw_reminders: Any) -> int | None:
     return None
 
 
-def _parse_event_resource(raw: Mapping[str, Any], *, fallback_id: str = "") -> RemoteEventState:
-    external_id = str(raw.get("id") or fallback_id)
+def _parse_event_resource(raw: Mapping[str, Any]) -> RemoteEventState:
+    external_id = raw.get("id")
+    if not isinstance(external_id, str) or not external_id.strip():
+        raise ValueError("Missing event identifier.")
     etag = raw.get("etag") if isinstance(raw.get("etag"), str) else None
     status = raw.get("status")
     if status == "cancelled":
@@ -174,9 +177,9 @@ def _parse_event_resource(raw: Mapping[str, Any], *, fallback_id: str = "") -> R
         if isinstance(end_obj.get("date"), str):
             raw_end_date = date.fromisoformat(end_obj["date"])
             # Google Calendar all-day end.date is exclusive; convert to inclusive.
-            all_day_end = (
-                raw_end_date - timedelta(days=1) if raw_end_date > all_day_start else all_day_start
-            )
+            if raw_end_date <= all_day_start:
+                raise ValueError("Invalid exclusive end date.")
+            all_day_end = raw_end_date - timedelta(days=1)
         else:
             all_day_end = all_day_start
 
@@ -218,6 +221,8 @@ def _serialize_event_body(
 
     if entry.all_day_start_date is not None:
         inclusive_end = entry.all_day_end_date or entry.all_day_start_date
+        if inclusive_end < entry.all_day_start_date or inclusive_end == date.max:
+            raise ValueError("Invalid all-day range.")
         body["start"] = {"date": entry.all_day_start_date.isoformat()}
         # Google Calendar requires exclusive end.date for all-day events.
         body["end"] = {"date": (inclusive_end + timedelta(days=1)).isoformat()}
@@ -246,9 +251,10 @@ def _serialize_event_body(
 
 
 def _require_if_match_etag(if_match_etag: str) -> str:
-    if not isinstance(if_match_etag, str) or not if_match_etag.strip():
-        raise ValueError("if_match_etag must be a non-empty string.")
-    return if_match_etag.strip()
+    # One strong entity-tag only. A wildcard or a list defeats reviewed-version checks.
+    if not isinstance(if_match_etag, str) or not re.fullmatch(r'"[!#-~]+"', if_match_etag):
+        raise ValueError("Expected a single strong If-Match ETag.")
+    return if_match_etag
 
 
 class GoogleCalendarGateway:
@@ -289,20 +295,25 @@ class GoogleCalendarGateway:
         start: datetime | None = None,
         end: datetime | None = None,
         sync_token: str | None = None,
+        *,
+        max_pages: int = 100,
     ) -> CalendarWindowResult:
         """List events across a time window or via incremental syncToken."""
+        if type(max_pages) is not int or max_pages < 1:
+            raise ValueError("Expected a positive page limit.")
+        seen: set[str] = set()
         events: list[RemoteEventState] = []
         page_token: str | None = None
         next_sync_token: str | None = None
         url = self._events_url(conn.calendar_id)
         headers = await self._auth_headers(conn)
 
-        while True:
-            params: dict[str, str] = {"showDeleted": "true"}
+        for _ in range(max_pages):
+            # Keep the expansion mode stable across the full and incremental pulls.
+            params: dict[str, str] = {"showDeleted": "true", "singleEvents": "true"}
             if sync_token is not None:
                 params["syncToken"] = sync_token
             else:
-                params["singleEvents"] = "true"
                 if start is not None:
                     params["timeMin"] = _format_rfc3339_utc(start)
                 if end is not None:
@@ -330,24 +341,26 @@ class GoogleCalendarGateway:
 
             try:
                 payload = response.json()
-            except ValueError:
+                if not isinstance(payload, dict) or not isinstance(payload.get("items", []), list):
+                    raise TypeError
+                for item in payload.get("items", []):
+                    if not isinstance(item, dict):
+                        raise TypeError
+                    events.append(_parse_event_resource(item))
+                page_token = payload.get("nextPageToken")
+                if page_token is None:
+                    next_sync_token = payload.get("nextSyncToken")
+                    if next_sync_token is not None and not isinstance(next_sync_token, str):
+                        raise ValueError
+                    break
+                if not isinstance(page_token, str) or not page_token.strip() or page_token in seen:
+                    raise ValueError
+                seen.add(page_token)
+            except (TypeError, ValueError, RecursionError):
                 raise GoogleUpstreamError(retryable=True) from None
-
-            items = payload.get("items") if isinstance(payload, dict) else None
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, dict):
-                        events.append(_parse_event_resource(item))
-
-            raw_next_page = payload.get("nextPageToken") if isinstance(payload, dict) else None
-            if isinstance(raw_next_page, str) and raw_next_page:
-                page_token = raw_next_page
-                continue
-
-            raw_sync_token = payload.get("nextSyncToken") if isinstance(payload, dict) else None
-            if isinstance(raw_sync_token, str) and raw_sync_token:
-                next_sync_token = raw_sync_token
-            break
+        else:
+            # Never let the caller advance a cursor using a partial window.
+            raise GoogleUpstreamError(retryable=False)
 
         return CalendarWindowResult(events=events, next_sync_token=next_sync_token)
 
@@ -376,11 +389,11 @@ class GoogleCalendarGateway:
 
         try:
             payload = response.json()
-        except ValueError:
+            if not isinstance(payload, dict) or payload.get("id") != external_id:
+                raise ValueError
+            return _parse_event_resource(payload)
+        except (ValueError, RecursionError):
             return RemoteEventState(external_id=external_id, remote_state="unavailable")
-        if not isinstance(payload, dict):
-            return RemoteEventState(external_id=external_id, remote_state="unavailable")
-        return _parse_event_resource(payload, fallback_id=external_id)
 
     async def create_event(
         self,
@@ -390,6 +403,11 @@ class GoogleCalendarGateway:
         private_props: Mapping[str, str] | None = None,
     ) -> RemoteSyncResult:
         """Create an event using a pre-persisted client event ID and private metadata."""
+        if not isinstance(client_event_id, str) or not re.fullmatch(r"[a-v0-9]{5,1024}", client_event_id):
+            raise ValueError("Invalid client event ID.")
+        expected_item_id = private_props.get("mixiItemId") if private_props else None
+        if not isinstance(expected_item_id, str) or not expected_item_id.strip():
+            raise ValueError("Missing mixiItemId.")
         url = self._events_url(conn.calendar_id)
         headers = await self._auth_headers(conn)
         body = _serialize_event_body(
@@ -413,10 +431,8 @@ class GoogleCalendarGateway:
             raise GoogleReauthRequiredError()
         if response.status_code == 409:
             existing = await self.get_event(conn, client_event_id)
-            expected_item_id = private_props.get("mixiItemId") if private_props else None
             if (
                 existing.remote_state == "present"
-                and expected_item_id is not None
                 and existing.private_properties.get("mixiItemId") == expected_item_id
             ):
                 return RemoteSyncResult(
@@ -431,11 +447,13 @@ class GoogleCalendarGateway:
 
         try:
             payload = response.json()
-        except ValueError:
+            if not isinstance(payload, dict) or payload.get("id") != client_event_id:
+                raise ValueError
+        except (ValueError, RecursionError):
             raise GoogleUpstreamError(retryable=True) from None
 
         return RemoteSyncResult(
-            external_id=str(payload.get("id") or client_event_id),
+            external_id=client_event_id,
             external_etag=payload.get("etag") if isinstance(payload.get("etag"), str) else None,
             updated_at=_parse_rfc3339(payload.get("updated")),
             reminder_minutes=_extract_reminder_minutes(payload.get("reminders")),
@@ -476,11 +494,13 @@ class GoogleCalendarGateway:
 
         try:
             payload = response.json()
-        except ValueError:
+            if not isinstance(payload, dict) or payload.get("id") != external_id:
+                raise ValueError
+        except (ValueError, RecursionError):
             raise GoogleUpstreamError(retryable=True) from None
 
         return RemoteSyncResult(
-            external_id=str(payload.get("id") or external_id),
+            external_id=external_id,
             external_etag=payload.get("etag") if isinstance(payload.get("etag"), str) else None,
             updated_at=_parse_rfc3339(payload.get("updated")),
             reminder_minutes=_extract_reminder_minutes(payload.get("reminders")),

@@ -290,3 +290,96 @@ async def test_reconcile_ambiguous_create_is_read_only_and_nfc_accent_sensitive(
         assert out_trunc.truncated is True
 
     assert set(methods) == {"GET"}
+
+
+@pytest.mark.parametrize("status", [200, 204, 408, 500, 501, 503])
+async def test_inconclusive_insert_is_never_retryable(status):
+    from mixi.google_integration.tasks_gateway import (
+        GoogleTasksGateway,
+        TaskCreateOutcomeUnknownError,
+        TaskCreatePayload,
+    )
+
+    methods = []
+
+    def handler(request):
+        methods.append(request.method)
+        return httpx.Response(status, json={"id": " "})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(TaskCreateOutcomeUnknownError):
+            await GoogleTasksGateway(client, _token).create_task(_conn(), TaskCreatePayload(title="A"))
+    assert methods == ["POST"]
+
+
+async def test_reconcile_requires_notes_completion_and_complete_pages():
+    from mixi.google_integration.tasks_gateway import (
+        AmbiguousTaskCreateItem,
+        GoogleTasksGateway,
+        GoogleUpstreamError,
+    )
+
+    item = AmbiguousTaskCreateItem(
+        title="Avó",
+        notes="Cafe\u0301",
+        confirmed_at=datetime(2027, 2, 1, tzinfo=UTC),
+    )
+    task = {"id": "one", "title": "Avó", "notes": "Café", "status": "needsAction"}
+    page = {
+        "items": [
+            dict(task, id="two", notes="Cafe"),
+            dict(task, id="three", status="completed"),
+            dict(task, id="old", updated="2026-01-01T00:00:00Z"),
+            task,
+        ]
+    }
+
+    def handler(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json=page)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        gw = GoogleTasksGateway(client, _token)
+        result = await gw.reconcile_ambiguous_create(_conn(), item)
+        assert result.status == "matched" and result.candidate_external_ids == ["one"]
+        page["nextPageToken"] = "more"
+        result = await gw.reconcile_ambiguous_create(_conn(), item, max_pages=1)
+        assert result.truncated and result.matched_task is None
+        for kwargs in ({"max_pages": 0}, {"clock_skew_seconds": -1}):
+            with pytest.raises(ValueError):
+                await gw.reconcile_ambiguous_create(_conn(), item, **kwargs)
+        for page in (
+            {"items": [task], "nextPageToken": 7},
+            {"items": [dict(task, due="bad")]},
+            {"items": [task, "bad"]},
+            [],
+        ):
+            with pytest.raises(GoogleUpstreamError):
+                await gw.reconcile_ambiguous_create(_conn(), item)
+
+
+def test_due_accepts_offset_dates_and_rejects_invalid_times():
+    from mixi.google_integration.tasks_gateway import parse_google_task_due
+
+    for offset in ("-03:00", "+14:00", "-04:00"):
+        assert parse_google_task_due("2027-03-14T00:00:00" + offset) == date(2027, 3, 14)
+    assert parse_google_task_due("2027-03-14Tinvalid") is None
+
+
+async def test_task_patch_validates_identity_and_writes_surface_reauth():
+    from mixi.google_integration.auth_service import GoogleReauthRequiredError, GoogleUpstreamError
+    from mixi.google_integration.tasks_gateway import GoogleTasksGateway, TaskCreatePayload, TaskPatchPayload
+
+    def handler(request):
+        return httpx.Response(status, json={"id": "other"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        gw = GoogleTasksGateway(client, _token)
+        status = 200
+        with pytest.raises(GoogleUpstreamError):
+            await gw.patch_task(_conn(), "one", TaskPatchPayload(notes=None))
+        status = 401
+        with pytest.raises(GoogleReauthRequiredError):
+            await gw.patch_task(_conn(), "one", TaskPatchPayload(notes=None))
+        with pytest.raises(GoogleReauthRequiredError):
+            await gw.create_task(_conn(), TaskCreatePayload(title="A"))

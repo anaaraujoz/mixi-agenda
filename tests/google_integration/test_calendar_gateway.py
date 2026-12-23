@@ -181,7 +181,7 @@ async def test_get_event_maps_present_deleted_unavailable_and_all_day_round_trip
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             captured_body.update(json.loads(request.content.decode("utf-8")))
-            return httpx.Response(200, json={"id": "evt-allday", "etag": '"etag-ad"'})
+            return httpx.Response(200, json={"id": "0123456789abcdef", "etag": '"etag-ad"'})
         c = mode["case"]
         if c == "present":
             return httpx.Response(
@@ -217,6 +217,7 @@ async def test_get_event_maps_present_deleted_unavailable_and_all_day_round_trip
                 entry_timezone="America/Manaus",
             ),
             "0123456789abcdef",
+            {"mixiItemId": "item-all-day"},
         )
         assert captured_body["start"] == {"date": "2027-05-04"}
         assert captured_body["end"] == {"date": "2027-05-05"}
@@ -291,3 +292,74 @@ async def test_list_window_sync_token_pagination_and_401_reauth():
         mode["case"] = "unauth"
         with pytest.raises(GoogleReauthRequiredError):
             await gw.list_window(_conn())
+
+
+async def test_calendar_rejects_unsafe_writes_before_auth():
+    from mixi.google_integration.calendar_gateway import CalendarEventPayload, GoogleCalendarGateway
+
+    async def no_token(_):
+        pytest.fail("Invalid write requested credentials")
+
+    async with httpx.AsyncClient() as client:
+        gw = GoogleCalendarGateway(client, no_token)
+        entry = CalendarEventPayload(title="Café", all_day_start_date=date(2027, 1, 1))
+        for bad in ("*", 'W/"weak"', '"one", "two"', '"tag"\r\nX: y', "unquoted"):
+            with pytest.raises(ValueError):
+                await gw.update_event(_conn(), entry, "id", bad)
+            with pytest.raises(ValueError):
+                await gw.delete_event(_conn(), "id", bad)
+        for bad in ("abcd", "abcdw", "ABCDE", "a" * 1025):
+            with pytest.raises(ValueError):
+                await gw.create_event(_conn(), entry, bad, {"mixiItemId": "abc"})
+        for props in (None, {}, {"mixiItemId": " "}):
+            with pytest.raises(ValueError):
+                await gw.create_event(_conn(), entry, "abcde", props)
+
+
+async def test_calendar_bounded_consistent_pulls_and_malformed_responses():
+    from mixi.google_integration.calendar_gateway import GoogleCalendarGateway, GoogleUpstreamError
+
+    calls = []
+    body = {"items": [], "nextSyncToken": "s"}
+
+    def handler(request):
+        calls.append(dict(request.url.params))
+        return httpx.Response(200, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        gw = GoogleCalendarGateway(client, _token)
+        await gw.list_window(_conn())
+        await gw.list_window(_conn(), sync_token="s")
+        assert all(p.get("singleEvents") == "true" for p in calls)
+        body = {"nextPageToken": "more"}
+        with pytest.raises(GoogleUpstreamError):
+            await gw.list_window(_conn(), max_pages=2)
+        assert len(calls) == 4
+        for body in ({}, {"id": "other"}, {"id": "evt", "start": {"date": "CANARY"}}):
+            assert (await gw.get_event(_conn(), "evt")).remote_state == "unavailable"
+        body = {"items": [{"id": "evt", "start": {"date": "CANARY"}}], "nextSyncToken": "s"}
+        with pytest.raises(GoogleUpstreamError) as error:
+            await gw.list_window(_conn())
+        assert "CANARY" not in str(error.value)
+
+
+async def test_calendar_writes_reject_mismatched_ids_and_surface_provider_auth():
+    from mixi.google_integration.auth_service import GoogleReauthRequiredError, GoogleUpstreamError
+    from mixi.google_integration.calendar_gateway import CalendarEventPayload, GoogleCalendarGateway
+
+    def handler(request):
+        return httpx.Response(status, json={"id": "other"})
+
+    entry = CalendarEventPayload(title="Feriado", all_day_start_date=date(2027, 1, 1))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        gw = GoogleCalendarGateway(client, _token)
+        for status, error in ((401, GoogleReauthRequiredError), (200, GoogleUpstreamError)):
+            with pytest.raises(error):
+                await gw.create_event(_conn(), entry, "abcde", {"mixiItemId": "one"})
+            with pytest.raises(error):
+                await gw.update_event(_conn(), entry, "abcde", '"v1"')
+        status = 401
+        with pytest.raises(GoogleReauthRequiredError):
+            await gw.get_event(_conn(), "abcde")
+        with pytest.raises(GoogleReauthRequiredError):
+            await gw.delete_event(_conn(), "abcde", '"v1"')
