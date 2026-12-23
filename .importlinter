@@ -1,0 +1,12 @@
+[importlinter]
+root_package = mixi
+
+[importlinter:contract:economy-isolation]
+name = Mascot economy must not import planning, scan, or Google modules
+type = forbidden
+source_modules =
+    mixi.mascot_economy
+forbidden_modules =
+    mixi.scan_pipeline
+    mixi.google_integration
+    mixi.planning_core
