@@ -202,6 +202,7 @@ async def test_maintenance_route_rejects_disabled_untrusted_forged_and_jwt_reque
         maintenance_enabled=True,
         maintenance_trusted_ingress=True,
         maintenance_trigger_id="trg-maint-001",
+        maintenance_target_host="test",
         neon_branch_id="br-ohio-synth-123",
         expected_neon_branch_id="br-ohio-synth-123",
     )
@@ -214,6 +215,12 @@ async def test_maintenance_route_rejects_disabled_untrusted_forged_and_jwt_reque
         draft_cleanup=lambda: fake_pass("cleanup"),
     )
     async with AsyncClient(transport=ASGITransport(app=enabled_app), base_url="http://test") as client:
+        wrong_target = await client.post(
+            "/_internal/maintenance",
+            headers={"host": "other.invalid", "x-neon-trigger-invocation-id": "inv-001"},
+            json=_schedule_payload(),
+        )
+        assert wrong_target.status_code == 403
         # Missing trigger header.
         r1 = await client.post("/_internal/maintenance", json=_schedule_payload())
         assert r1.status_code == 401 and r1.text == ""
@@ -306,6 +313,7 @@ async def test_maintenance_route_isolates_pass_failure_and_handles_sweep_failure
         maintenance_enabled=True,
         maintenance_trusted_ingress=True,
         maintenance_trigger_id="trg-maint-001",
+        maintenance_target_host="test",
         neon_branch_id="br-ohio-synth-123",
         expected_neon_branch_id="br-ohio-synth-123",
         maintenance_pass_timeout_sec=0.2,
@@ -490,6 +498,7 @@ def test_stage_script_produces_clean_bundle_and_isolated_smoke_import(tmp_path: 
     assert (out_dir / "mixi" / "main.py").is_file()
     assert (out_dir / "pyproject.toml").is_file()
     assert (out_dir / "uv.lock").is_file()
+    subprocess.run(["uv", "lock", "--check", "--offline"], cwd=out_dir, check=True)
 
     # Forbidden files/directories must never leak into the bundle.
     all_rel_paths = [str(p.relative_to(out_dir)) for p in out_dir.rglob("*")]
@@ -546,3 +555,58 @@ def test_neon_ts_configures_python314_mixi_entrypoint_without_secrets():
     assert "postgresql://" not in text_content
     assert "neondb_owner" not in text_content
     assert "BEGIN PRIVATE KEY" not in text_content
+
+
+async def test_synthetic_release_verification():
+    import json
+    from unittest.mock import AsyncMock
+    import httpx
+    from deploy.neon.verify import verify
+
+    env = _valid_deploy_env()
+    env.update(MIXI_NEON_PROJECT_ID="synthetic", NEON_API_KEY="marker", GITHUB_SHA="commit",
+               MIXI_NEON_ENDPOINT_HOST="ep-synth-pooler.us-east-2.aws.neon.tech",
+               MIXI_SYNTHETIC_ORIGINS="https://synthetic.invalid")
+    evidence = dict(commit="commit", project="synthetic", function="mixi",
+                    branch=env["NEON_BRANCH_ID"], origins=[env["MIXI_SYNTHETIC_ORIGINS"]],
+                    synthetic_only=True, restricted_runtime=True, streaming=True, no_disk=True,
+                    no_payload_capture=True, trigger_headers_stripped=True, schedule_disabled=True,
+                    retention_reviewed=True)
+    env["MIXI_HOSTED_EVIDENCE"] = json.dumps(evidence)
+    endpoint = dict(id="ep-synth", branch_id=env["NEON_BRANCH_ID"], project_id="synthetic",
+                    region_id="aws-us-east-2", host="ep-synth.us-east-2.aws.neon.tech")
+
+    def handler(request):
+        if request.url.host == "console.neon.tech":
+            assert request.url.path == "/api/v2/projects/synthetic/endpoints/ep-synth"
+            return httpx.Response(200, json={"endpoint": endpoint})
+        assert "authorization" not in request.headers
+        if request.url.path == "/api/v1/scans/photo":
+            return httpx.Response(502, json={"code": "UPSTREAM_UNAVAILABLE"})
+        assert request.url.path == "/_internal/maintenance"
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        check = AsyncMock()
+        await verify(env, client, check)
+        assert check.await_count == 5
+        with pytest.raises(ValueError):
+            await verify(env | {"GITHUB_SHA": "different"}, client, check)
+        endpoint["branch_id"] = "other"
+        with pytest.raises(ValueError):
+            await verify(env, client, check)
+
+
+def test_runtime_checks_injected_credentials_independently_of_optional_pools():
+    from mixi.shared.config import DeploymentConfigError, validate_deployment_environment
+
+    env = _valid_deploy_env()
+    env["MIXI_NEON_ENDPOINT_HOST"] = "ep-synth-pooler.us-east-2.aws.neon.tech"
+    del env["MIXI_ECONOMY_DSN"]
+    validate_deployment_environment(env, runtime=True)
+    for change in ({"DATABASE_URL": env["DATABASE_URL"].replace("mixi_planning_role", "owner")},
+                   {"MIXI_NEON_ENDPOINT_HOST": "other"},
+                   {"MIXI_MIGRATION_DSN": "invalid"},
+                   {"MIXI_PLANNING_DSN": env["MIXI_PLANNING_DSN"] + "&host=other"}):
+        with pytest.raises(DeploymentConfigError):
+            validate_deployment_environment(env | change, runtime=True)

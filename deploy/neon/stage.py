@@ -87,6 +87,13 @@ def stage_bundle(output_dir: Path) -> Path:
     )
     shutil.copy2(lock_path, output_dir / "uv.lock")
 
+    # Start with the repository pins and prune development-only dependencies.
+    subprocess.run(["uv", "lock"], cwd=output_dir, check=True)
+    subprocess.run(["uv", "lock", "--check", "--offline"], cwd=output_dir, check=True)
+    locked = tomllib.loads(lock_path.read_text())["package"]
+    staged = tomllib.loads((output_dir / "uv.lock").read_text())["package"]
+    if any(pkg not in locked for pkg in staged if pkg["name"] != "mixi"):
+        raise RuntimeError("Staged production dependency differs from repository lock")
     _assert_bundle_clean(output_dir)
     return output_dir
 

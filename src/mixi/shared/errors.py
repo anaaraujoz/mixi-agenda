@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Sequence
 from uuid import UUID
 
@@ -67,7 +68,7 @@ class MixiAPIError(Exception):
         recovery_actions: Sequence[str] = (),
     ) -> None:
         self.status_code = status_code
-        self.code = code
+        self.code = code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else "INTERNAL_ERROR"
         self.message = error_message(code)
         self.field_errors = [err.to_localized() for err in field_errors]
         self.retryable = retryable
@@ -112,9 +113,17 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
         field_errors: list[FieldError] = []
+        # Only echo names declared by the route. Mapping keys and extra
+        # properties in Pydantic error locations can contain user content.
+        dependant = getattr(_request.scope.get("route"), "dependant", None)
+        declared = set()
+        for group in ("query_params", "path_params", "header_params", "body_params"):
+            for param in getattr(dependant, group, ()):
+                declared.add(param.alias)
+                declared.update(getattr(param.field_info.annotation, "model_fields", {}))
         for item in exc.errors():
-            loc_parts = [str(part) for part in item.get("loc", ()) if part not in {"body", "query", "path"}]
-            field_name = ".".join(loc_parts) or "request"
+            loc = item.get("loc", ())
+            field_name = loc[1] if len(loc) > 1 and loc[1] in declared else "request"
             field_errors.append(
                 FieldError(
                     field=field_name,

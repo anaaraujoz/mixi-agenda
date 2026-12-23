@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import os
+import secrets
+import subprocess
+import time
 import re
 import uuid
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -21,14 +25,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ROLES_SQL_PATH = REPO_ROOT / "deploy" / "neon" / "roles.sql"
 ALEMBIC_INI_PATH = REPO_ROOT / "alembic.ini"
 
-DEFAULT_ADMIN_DSN = "postgresql://postgres:mixi_local_dev@127.0.0.1:5432/mixi_test"
 TEST_JWT_SECRET = "mixi-synthetic-test-jwt-secret-key-at-least-32-bytes"
 
 ROLE_PASSWORDS = {
-    "mixi_migration_role": "mixi_test_pw_migration",
-    "mixi_planning_role": "mixi_test_pw_planning",
-    "mixi_economy_role": "mixi_test_pw_economy",
-    "mixi_outbox_relay_role": "mixi_test_pw_relay",
+    "mixi_migration_role": secrets.token_hex(24),
+    "mixi_planning_role": secrets.token_hex(24),
+    "mixi_economy_role": secrets.token_hex(24),
+    "mixi_outbox_relay_role": secrets.token_hex(24),
 }
 
 
@@ -72,13 +75,13 @@ def build_alembic_config(migration_dsn: str) -> Config:
 
 
 def run_alembic_upgrade(migration_dsn: str, revision: str = "head") -> None:
-    os.environ["MIXI_MIGRATION_DSN"] = migration_dsn
-    command.upgrade(build_alembic_config(migration_dsn), revision)
+    with patch.dict(os.environ, MIXI_MIGRATION_DSN=migration_dsn):
+        command.upgrade(build_alembic_config(migration_dsn), revision)
 
 
 def run_alembic_downgrade(migration_dsn: str, revision: str = "base") -> None:
-    os.environ["MIXI_MIGRATION_DSN"] = migration_dsn
-    command.downgrade(build_alembic_config(migration_dsn), revision)
+    with patch.dict(os.environ, MIXI_MIGRATION_DSN=migration_dsn):
+        command.downgrade(build_alembic_config(migration_dsn), revision)
 
 
 def make_jwt(
@@ -100,9 +103,44 @@ def make_jwt(
     return jwt.encode(payload, secret, algorithm=algorithm)
 
 
+def check_test_target(dsn: str) -> None:
+    target = urlparse(dsn)
+    if (target.scheme != "postgresql" or target.hostname != "127.0.0.1"
+            or target.path != "/mixi_test" or target.query or target.fragment or target.params):
+        raise ValueError("Tests require a disposable loopback mixi_test cluster")
+
+
 @pytest.fixture(scope="session")
-def admin_dsn() -> str:
-    return os.environ.get("MIXI_TEST_ADMIN_DSN", DEFAULT_ADMIN_DSN)
+def admin_dsn():
+    configured = os.environ.get("MIXI_TEST_ADMIN_DSN")
+    if configured:
+        check_test_target(configured)
+        if os.environ.get("MIXI_TEST_DISPOSABLE") != "1":
+            pytest.fail("MIXI_TEST_ADMIN_DSN requires MIXI_TEST_DISPOSABLE=1 on a fresh cluster")
+        yield configured
+        return
+
+    password = secrets.token_hex(24)
+    container = subprocess.check_output([
+        "podman", "run", "--rm", "-d", "-p", "127.0.0.1::5432",
+        "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_DB=mixi_test",
+        "docker.io/library/postgres:17-alpine",
+    ], env={**os.environ, "POSTGRES_PASSWORD": password}, text=True).strip()
+    try:
+        address = subprocess.check_output(["podman", "port", container, "5432/tcp"], text=True).strip()
+        dsn = f"postgresql://postgres:{password}@{address}/mixi_test"
+        check_test_target(dsn)
+        for _ in range(60):
+            try:
+                with psycopg.connect(dsn, connect_timeout=2):
+                    break
+            except psycopg.OperationalError:
+                time.sleep(0.5)
+        else:
+            pytest.fail("Disposable Postgres failed to start")
+        yield dsn
+    finally:
+        subprocess.run(["podman", "stop", container], check=True)
 
 
 @pytest.fixture(scope="session")
@@ -112,6 +150,8 @@ def isolated_db(admin_dsn: str) -> dict[str, str]:
     assert re.fullmatch(r"mixi_test_[a-f0-9]{10}", db_name)
 
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = ANY(%s)", (list(ROLE_PASSWORDS),)).fetchone():
+            pytest.fail("Refusing to provision over existing Mixi roles")
         conn.execute(psql.SQL("CREATE DATABASE {}").format(psql.Identifier(db_name)))
 
     db_admin_dsn = replace_dsn_credentials(admin_dsn, database=db_name)

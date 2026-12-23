@@ -38,6 +38,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
         populate_by_name=True,
     )
 
@@ -54,16 +55,23 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("expected_neon_branch_id", "MIXI_EXPECTED_NEON_BRANCH_ID"),
     )
 
+    neon_endpoint_host: str | None = None
+    maintenance_target_host: str | None = None
+    maintenance_trigger_name: str = "mixi-maintenance"
+
     planning_dsn: str | None = Field(
         default=None,
+        repr=False,
         validation_alias=AliasChoices("planning_dsn", "MIXI_PLANNING_DSN"),
     )
     economy_dsn: str | None = Field(
         default=None,
+        repr=False,
         validation_alias=AliasChoices("economy_dsn", "MIXI_ECONOMY_DSN"),
     )
     relay_dsn: str | None = Field(
         default=None,
+        repr=False,
         validation_alias=AliasChoices("relay_dsn", "MIXI_RELAY_DSN"),
     )
     require_tls: bool = Field(
@@ -83,6 +91,7 @@ class Settings(BaseSettings):
 
     jwt_secret: str | None = Field(
         default=None,
+        repr=False,
         validation_alias=AliasChoices("jwt_secret", "MIXI_JWT_SECRET"),
     )
     jwt_algorithms: tuple[str, ...] = ("HS256",)
@@ -102,6 +111,7 @@ class Settings(BaseSettings):
     )
     neon_ai_gateway_token: str | None = Field(
         default=None,
+        repr=False,
         validation_alias=AliasChoices(
             "neon_ai_gateway_token",
             "NEON_AI_GATEWAY_TOKEN",
@@ -116,9 +126,7 @@ class Settings(BaseSettings):
     )
     maintenance_trusted_ingress: bool = Field(
         default=False,
-        validation_alias=AliasChoices(
-            "maintenance_trusted_ingress", "MIXI_MAINTENANCE_TRUSTED_INGRESS"
-        ),
+        validation_alias=AliasChoices("maintenance_trusted_ingress", "MIXI_MAINTENANCE_TRUSTED_INGRESS"),
     )
     maintenance_trigger_id: str | None = Field(
         default=None,
@@ -128,9 +136,7 @@ class Settings(BaseSettings):
         default=20.0,
         gt=0.0,
         le=300.0,
-        validation_alias=AliasChoices(
-            "maintenance_pass_timeout_sec", "MIXI_MAINTENANCE_PASS_TIMEOUT_SEC"
-        ),
+        validation_alias=AliasChoices("maintenance_pass_timeout_sec", "MIXI_MAINTENANCE_PASS_TIMEOUT_SEC"),
     )
 
 
@@ -149,6 +155,7 @@ def validate_runtime_dsn(
     dsn: str | None,
     *,
     expected_role: str | None = None,
+    expected_host: str | None = None,
     require_tls: bool = True,
     require_pooled: bool = True,
 ) -> None:
@@ -174,7 +181,14 @@ def validate_runtime_dsn(
     if not host:
         raise DeploymentConfigError(f"{var_name} must specify a database host.")
 
-    if require_pooled and "pooler" not in host:
+    if parsed.fragment or any(
+        k not in {"sslmode", "channel_binding"} or len(v) != 1
+        for k, v in parse_qs(parsed.query, keep_blank_values=True).items()
+    ):
+        raise DeploymentConfigError(f"{var_name} contains unsupported connection options.")
+    if expected_host and host != expected_host:
+        raise DeploymentConfigError(f"{var_name} does not match the selected endpoint.")
+    if require_pooled and not host.split(".")[0].endswith("-pooler"):
         raise DeploymentConfigError(f"{var_name} must use a pooled database endpoint.")
 
     if require_tls:
@@ -189,25 +203,26 @@ def validate_deployment_environment(
     *,
     require_tls: bool = True,
     require_pooled: bool = True,
+    runtime: bool = False,
 ) -> None:
     """Validate effective Neon Function environment overrides before promotion."""
     branch_id = (env.get("NEON_BRANCH_ID") or "").strip()
     expected_branch = (env.get("MIXI_EXPECTED_NEON_BRANCH_ID") or "").strip()
     if not branch_id or not expected_branch:
-        raise DeploymentConfigError(
-            "Both NEON_BRANCH_ID and MIXI_EXPECTED_NEON_BRANCH_ID must be set."
-        )
+        raise DeploymentConfigError("Both NEON_BRANCH_ID and MIXI_EXPECTED_NEON_BRANCH_ID must be set.")
     if branch_id != expected_branch:
         raise DeploymentConfigError("NEON_BRANCH_ID does not match expected branch.")
 
+    if runtime and not env.get("MIXI_NEON_ENDPOINT_HOST"):
+        raise DeploymentConfigError("Missing deployment endpoint.")
     # Neon injects owner DATABASE_URL and DATABASE_URL_UNPOOLED by default; both must be overridden.
     for injected_var in ("DATABASE_URL", "DATABASE_URL_UNPOOLED"):
         validate_runtime_dsn(
             injected_var,
             env.get(injected_var),
-            expected_role=None,
+            expected_role="mixi_planning_role",
             require_tls=require_tls,
-            require_pooled=False,
+            require_pooled=require_pooled and injected_var == "DATABASE_URL",
         )
 
     validate_runtime_dsn(
@@ -217,20 +232,39 @@ def validate_deployment_environment(
         require_tls=require_tls,
         require_pooled=require_pooled,
     )
-    validate_runtime_dsn(
-        "MIXI_ECONOMY_DSN",
-        env.get("MIXI_ECONOMY_DSN"),
-        expected_role="mixi_economy_role",
-        require_tls=require_tls,
-        require_pooled=require_pooled,
+    # Optional pools validate independently on checkout in the Function.
+    # Promotion, in contrast, requires all three roles to pass.
+    optional = (
+        {}
+        if runtime
+        else {
+            "MIXI_ECONOMY_DSN": "mixi_economy_role",
+            "MIXI_RELAY_DSN": "mixi_outbox_relay_role",
+        }
     )
-    validate_runtime_dsn(
-        "MIXI_RELAY_DSN",
-        env.get("MIXI_RELAY_DSN"),
-        expected_role="mixi_outbox_relay_role",
-        require_tls=require_tls,
-        require_pooled=require_pooled,
-    )
+    for key, expected_role in optional.items():
+        validate_runtime_dsn(
+            key,
+            env.get(key),
+            expected_role=expected_role,
+            require_tls=require_tls,
+            require_pooled=require_pooled,
+        )
+
+    pooled_host = urlparse(env["MIXI_PLANNING_DSN"]).hostname
+    if not pooled_host or not pooled_host.endswith(".us-east-2.aws.neon.tech"):
+        raise DeploymentConfigError("Expected an Ohio endpoint.")
+    if env.get("MIXI_NEON_ENDPOINT_HOST", pooled_host) != pooled_host:
+        raise DeploymentConfigError("Unexpected Neon endpoint.")
+    for key in ("DATABASE_URL", "DATABASE_URL_UNPOOLED", *optional):
+        parsed = urlparse(env[key])
+        allowed = {pooled_host}
+        if key == "DATABASE_URL_UNPOOLED":
+            allowed.add(pooled_host.replace("-pooler.", ".", 1))
+        if parsed.hostname not in allowed or parsed.path != urlparse(env["MIXI_PLANNING_DSN"]).path:
+            raise DeploymentConfigError("Deployment credentials target different databases.")
+    if env.get("MIXI_MIGRATION_DSN"):
+        raise DeploymentConfigError("Migration credentials forbidden in runtime.")
 
     jwt_secret = (env.get("MIXI_JWT_SECRET") or "").strip()
     if len(jwt_secret) < 32:

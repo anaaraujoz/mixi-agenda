@@ -1,0 +1,11 @@
+{
+  "name": "mixi-deployment",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check:neon": "node --input-type=module -e \"import {schemas} from '@neon/config/v1'; import config from './neon.ts'; schemas.config.parse(config)\""
+  },
+  "devDependencies": {
+    "@neon/config": "1.18.2"
+  }
+}

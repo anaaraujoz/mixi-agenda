@@ -456,6 +456,43 @@ def test_cross_user_direct_sql_references_rejected(migrated_db: dict[str, str]):
                 (uuid.uuid4(), user_b, op_a, entry_b, now),
             )
 
+        # Hold all other parents valid while swapping only the draft reference.
+        op_b, proposal_a, item = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        conn.execute("""
+            INSERT INTO planning.sync_operations
+                (id,user_id,idempotency_key,operation_type,request_fingerprint,status,created_at,updated_at)
+            VALUES (%s,%s,'idem-b','batch_confirm','hash-b','in_progress',now(),now())
+        """, (op_b, user_b))
+        conn.execute("""
+            INSERT INTO planning.scan_proposals
+                (id,user_id,scan_session_id,bucket,detection_kind,review_status,proposed_payload)
+            VALUES (%s,%s,%s,'ready','addition','pending','{}')
+        """, (proposal_a, user_a, session_a))
+        insert_item = """
+            INSERT INTO planning.sync_operation_items
+                (id,user_id,operation_id,planner_entry_id,effect_type,item_idempotency_key,
+                 confirmed_payload,confirmed_at,confirmed_timezone,confirmed_local_date,
+                 expected_entry_version,status,scan_session_id,proposal_id)
+            VALUES (%s,%s,%s,%s,'create_task','item','{}',now(),'UTC',current_date,1,'queued',%s,%s)
+        """
+        for scan, proposal in ((session_a, None), (None, proposal_a)):
+            with pytest.raises(pg_errors.ForeignKeyViolation):
+                conn.execute(insert_item, (item, user_b, op_b, entry_b, scan, proposal))
+        conn.execute(insert_item, (item, user_b, op_b, entry_b, None, None))
+        for scan, proposal in ((session_a, None), (None, proposal_a)):
+            with pytest.raises(pg_errors.ForeignKeyViolation):
+                conn.execute("""
+                    UPDATE planning.sync_operation_items SET scan_session_id=%s, proposal_id=%s
+                    WHERE id=%s
+                """, (scan, proposal, item))
+        accepted = uuid.uuid4()
+        conn.execute(insert_item, (accepted, user_a, op_a, entry_a, session_a, proposal_a))
+        conn.execute("DELETE FROM planning.scan_proposals WHERE id=%s", (proposal_a,))
+        assert conn.execute("""
+            SELECT user_id, proposal_id, confirmed_payload, status
+            FROM planning.sync_operation_items WHERE id=%s
+        """, (accepted,)).fetchone() == (user_a, None, {}, "queued")
+
         # User B attempting to reference User A's ledger_entry_id.
         with pytest.raises(pg_errors.ForeignKeyViolation):
             conn.execute(

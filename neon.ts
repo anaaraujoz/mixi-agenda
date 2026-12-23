@@ -7,7 +7,7 @@ import { defineConfig } from "@neon/config/v1";
  * Override BOTH DATABASE_URL and DATABASE_URL_UNPOOLED with restricted
  * branch-local credentials in Neon Environment Variables before promotion.
  *
- * Scheduled trigger (`*/15 * * * *` -> POST /_internal/maintenance) stays
+ * Scheduled trigger (every 15 minutes -> POST /_internal/maintenance) stays
  * disabled until Task 14 verifies branch/trigger bindings on a synthetic branch.
  */
 export default defineConfig({

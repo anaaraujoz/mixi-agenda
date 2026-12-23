@@ -65,7 +65,9 @@ def create_maintenance_router(
         if not settings.maintenance_trusted_ingress:
             return Response(status_code=403)
         if (
-            not settings.expected_neon_branch_id
+            not settings.maintenance_target_host
+            or request.url.hostname != settings.maintenance_target_host
+            or not settings.expected_neon_branch_id
             or not settings.neon_branch_id
             or settings.neon_branch_id != settings.expected_neon_branch_id
         ):
@@ -79,7 +81,11 @@ def create_maintenance_router(
 
         if not isinstance(delivery, ScheduleTriggerInvocation):
             return Response(status_code=403)
-        if not settings.maintenance_trigger_id or delivery.trigger.id != settings.maintenance_trigger_id:
+        if (
+            not settings.maintenance_trigger_id
+            or delivery.trigger.id != settings.maintenance_trigger_id
+            or delivery.trigger.name != settings.maintenance_trigger_name
+        ):
             return Response(status_code=403)
 
         passes: tuple[tuple[str, MaintenancePass | None], ...] = (
@@ -91,9 +97,7 @@ def create_maintenance_router(
         failed = 0
         skipped = 0
         for pass_name, fn in passes:
-            outcome = await _run_bounded_pass(
-                pass_name, fn, settings.maintenance_pass_timeout_sec
-            )
+            outcome = await _run_bounded_pass(pass_name, fn, settings.maintenance_pass_timeout_sec)
             if outcome == "succeeded":
                 succeeded += 1
             elif outcome == "failed":

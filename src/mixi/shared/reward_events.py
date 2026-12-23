@@ -7,7 +7,7 @@ from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 RewardType = Literal["qualifying_scan", "note_written_down"]
 RewardProcessingOutcome = Literal[
@@ -16,6 +16,12 @@ RewardProcessingOutcome = Literal[
     "timezone_guard_skipped",
     "duplicate_ignored",
 ]
+
+
+def reward_source_key(reward_type: RewardType, source_id: UUID) -> str:
+    """Use the persisted scan session or pending note UUID, never request text."""
+    prefix = "scan" if reward_type == "qualifying_scan" else "note"
+    return f"{prefix}:{source_id}:{reward_type}"
 
 
 class SanitizedRewardEvent(BaseModel):
@@ -31,13 +37,17 @@ class SanitizedRewardEvent(BaseModel):
     eligibility_timezone: str
     local_calendar_date: date
 
-    @field_validator("source_dedup_key")
-    @classmethod
-    def validate_source_dedup_key(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("source_dedup_key must not be blank.")
-        return stripped
+    @model_validator(mode="after")
+    def validate_source_and_day(self) -> SanitizedRewardEvent:
+        parts = self.source_dedup_key.split(":")
+        if len(parts) != 3 or self.source_dedup_key != reward_source_key(self.reward_type, UUID(parts[1])):
+            raise ValueError("Reward key does not match event type and canonical UUID.")
+        if (
+            self.occurred_at.astimezone(ZoneInfo(self.eligibility_timezone)).date()
+            != self.local_calendar_date
+        ):
+            raise ValueError("Reward date does not match original local day.")
+        return self
 
     @field_validator("occurred_at")
     @classmethod
@@ -51,6 +61,6 @@ class SanitizedRewardEvent(BaseModel):
     def validate_iana_timezone(cls, value: str) -> str:
         try:
             ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError):
+        except ZoneInfoNotFoundError, ValueError:
             raise ValueError("eligibility_timezone must be a valid IANA timezone.") from None
         return value

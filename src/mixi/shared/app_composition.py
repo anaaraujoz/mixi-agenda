@@ -8,10 +8,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.responses import JSONResponse
+from starlette._utils import get_route_path
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mixi.shared.config import Settings
 from mixi.shared.db import DatabasePools
-from mixi.shared.errors import MixiAPIError, register_exception_handlers
+from mixi.shared.errors import (
+    MixiAPIError,
+    build_error_envelope,
+    register_exception_handlers,
+)
 from mixi.shared.logging import configure_logging
 
 
@@ -39,6 +46,26 @@ FEATURE_ROUTER_REGISTRY: tuple[RouterSpec, ...] = (
     RouterSpec(name="accessories_router", module_path="mixi.mascot_economy.accessories_router"),
     RouterSpec(name="mascot_router", module_path="mixi.mascot_economy.mascot_router"),
 )
+
+
+class PhotoReleaseGate:
+    """Run before FastAPI can parse multipart bodies or resolve dependencies."""
+
+    def __init__(self, app: ASGIApp, settings: Settings):
+        self.app = app
+        self.settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "POST"
+            and get_route_path(scope).rstrip("/") == "/api/v1/scans/photo"
+            and not self.settings.scan_live_enabled
+        ):
+            error = build_error_envelope(code="UPSTREAM_UNAVAILABLE")
+            await JSONResponse(error.model_dump(mode="json"), status_code=502)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 def require_live_scan_enabled(request: Request) -> None:
@@ -91,6 +118,7 @@ def compose_app(
             await pools.dispose()
 
     app = FastAPI(title="Mixi API", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(PhotoReleaseGate, settings=resolved_settings)
     app.state.settings = resolved_settings
     app.state.pools = pools
     register_exception_handlers(app)

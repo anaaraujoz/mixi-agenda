@@ -489,6 +489,18 @@ class SyncOperationItem(Base):
         UniqueConstraint("user_id", "id", name="uq_sync_operation_items_user_id"),
         UniqueConstraint("user_id", "item_idempotency_key", name="uq_sync_operation_items_idem"),
         ForeignKeyConstraint(
+            ["user_id", "scan_session_id"],
+            ["planning.scan_sessions.user_id", "planning.scan_sessions.id"],
+            name="fk_sync_item_scan_session_id",
+            ondelete="SET NULL (scan_session_id)",
+        ),
+        ForeignKeyConstraint(
+            ["user_id", "proposal_id"],
+            ["planning.scan_proposals.user_id", "planning.scan_proposals.id"],
+            name="fk_sync_item_proposal_id",
+            ondelete="SET NULL (proposal_id)",
+        ),
+        ForeignKeyConstraint(
             ["user_id", "operation_id"],
             ["planning.sync_operations.user_id", "planning.sync_operations.id"],
             name="fk_sync_operation_items_user_operation",

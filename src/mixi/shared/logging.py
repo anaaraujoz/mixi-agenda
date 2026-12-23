@@ -64,7 +64,7 @@ def redact_text(value: str) -> str:
 
 def redact_value(value: Any) -> Any:
     """Recursively redact sensitive values inside log arguments and extra metadata."""
-    if isinstance(value, (bytes, bytearray, memoryview)):
+    if isinstance(value, (bytes, bytearray, memoryview, BaseException)):
         return REDACTED
     if isinstance(value, str):
         return redact_text(value)
@@ -84,10 +84,14 @@ class RedactingLogFilter(logging.Filter):
     """Logging filter that strips sensitive payloads before records leave the process."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info or record.exc_text:
+            record.exc_info = None
+            record.exc_text = REDACTED
+        record.stack_info = None
         if isinstance(record.msg, str):
             record.msg = redact_text(record.msg)
-        elif isinstance(record.msg, (bytes, bytearray, memoryview)):
-            record.msg = REDACTED
+        else:
+            record.msg = redact_value(record.msg)
 
         if record.args:
             if isinstance(record.args, dict):
@@ -130,10 +134,23 @@ class RedactingLogFilter(logging.Filter):
         return True
 
 
+class _PropagationGuard(logging.Handler):
+    """Filter child records before propagation, including to sinks added later."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        pass  # The host owns formatting and output.
+
+
 def configure_logging(level: int = logging.INFO) -> logging.Logger:
-    """Configure root JSON-safe Mixi logger with RedactingLogFilter attached."""
     logger = logging.getLogger("mixi")
     logger.setLevel(level)
-    if not any(isinstance(f, RedactingLogFilter) for f in logger.filters):
-        logger.addFilter(RedactingLogFilter())
+    if not logger.hasHandlers():
+        logger.addHandler(logging.StreamHandler())
+    for name in ("mixi", "sqlalchemy", "uvicorn", "uvicorn.error", "uvicorn.access"):
+        parent = logging.getLogger(name)
+        if not any(isinstance(h, _PropagationGuard) for h in parent.handlers):
+            parent.addHandler(_PropagationGuard())
+        for handler in parent.handlers:
+            if not any(isinstance(f, RedactingLogFilter) for f in handler.filters):
+                handler.addFilter(RedactingLogFilter())
     return logger

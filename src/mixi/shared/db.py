@@ -3,29 +3,69 @@
 from __future__ import annotations
 
 import ssl
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from fastapi import Request
-from sqlalchemy import text
+from sqlalchemy import event
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
-
-from mixi.shared.config import DeploymentConfigError, Settings
-
-_FORBIDDEN_ROLE_MEMBERSHIPS = frozenset(
-    {
-        "mixi_migration_role",
-        "neon_superuser",
-        "pg_read_all_data",
-        "pg_write_all_data",
-        "pg_execute_server_program",
-        "pg_signal_backend",
-        "rds_superuser",
-    }
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
 )
-_TLS_MODES = frozenset({"require", "verify-ca", "verify-full"})
+
+from mixi.shared.config import DeploymentConfigError, Settings, validate_runtime_dsn
+
+_ROLES = {"planning": "mixi_planning_role", "economy": "mixi_economy_role", "relay": "mixi_outbox_relay_role"}
+
+# Check privileges even if schema USAGE currently masks an accidental grant.
+_IDENTITY_SQL = """
+WITH objects AS (
+    SELECT c.oid, n.nspname AS ns, c.relname,
+           (n.nspname = 'planning' AND $1 = 'mixi_planning_role'
+            OR n.nspname = 'economy' AND $1 = 'mixi_economy_role') AS writable,
+           (n.nspname = 'planning' AND c.relname = 'reward_outbox_events'
+            AND $1 = 'mixi_outbox_relay_role') AS relay,
+           (n.nspname = 'core' AND c.relname = 'users'
+            AND $1 IN ('mixi_planning_role','mixi_economy_role')) AS users
+    FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid
+    WHERE n.nspname IN ('planning','economy','core') AND c.relkind IN ('r','p','v','m','f')
+)
+SELECT current_user = $1 AND session_user = $1
+    AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolreplication)
+    AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
+    AND NOT has_database_privilege(current_database(), 'CREATE')
+    AND NOT EXISTS (
+        SELECT FROM pg_namespace n WHERE nspname IN ('planning','economy','core','public')
+        AND has_schema_privilege(n.oid,'CREATE'))
+    AND NOT EXISTS (
+        SELECT FROM pg_namespace n WHERE nspname IN ('planning','economy','core')
+        AND has_schema_privilege(n.oid,'USAGE') <> CASE nspname
+            WHEN 'planning' THEN $1 IN ('mixi_planning_role','mixi_outbox_relay_role')
+            WHEN 'economy' THEN $1 = 'mixi_economy_role'
+            ELSE $1 IN ('mixi_planning_role','mixi_economy_role') END)
+    AND (SELECT count(*) FROM objects) >= 22
+    AND NOT EXISTS (
+        SELECT FROM objects o
+        WHERE has_table_privilege(o.oid, 'TRUNCATE,REFERENCES,TRIGGER')
+           OR has_any_column_privilege(o.oid, 'REFERENCES')
+           OR has_any_column_privilege(o.oid, 'SELECT') <> (writable OR relay OR users)
+           OR has_table_privilege(o.oid, 'SELECT') <> (writable OR relay OR users)
+           OR has_any_column_privilege(o.oid, 'INSERT') <> writable
+           OR has_table_privilege(o.oid, 'INSERT') <> writable
+           OR has_table_privilege(o.oid, 'DELETE') <> writable
+           OR has_table_privilege(o.oid, 'UPDATE') <> (writable OR relay)
+           OR EXISTS (
+               SELECT FROM pg_attribute a WHERE a.attrelid = o.oid AND a.attnum > 0
+               AND NOT a.attisdropped AND has_column_privilege(o.oid,a.attnum,'UPDATE')
+                   <> (writable OR relay OR (users AND $1 = 'mixi_planning_role'
+                                            AND a.attname IN ('timezone','updated_at')))))
+FROM pg_roles r WHERE rolname = current_user
+"""
 
 
 class PoolUnavailableError(RuntimeError):
@@ -73,65 +113,26 @@ def normalize_asyncpg_dsn(dsn: str, *, require_tls: bool = True) -> tuple[str, d
     return normalized_url, connect_args
 
 
-async def verify_pool_identity(
-    dsn: str,
-    *,
-    expected_role: str,
-    require_tls: bool = True,
-) -> None:
-    """Verify the effective PostgreSQL role is restricted and has no elevated memberships."""
-    url, connect_args = normalize_asyncpg_dsn(dsn, require_tls=require_tls)
-    engine = create_async_engine(
-        url,
-        echo=False,
-        echo_pool=False,
-        pool_pre_ping=True,
-        connect_args=connect_args,
-    )
+def _guard_checkouts(engine: AsyncEngine, expected_role: str) -> None:
+    async def check(connection):
+        valid = await connection.fetchval(_IDENTITY_SQL, expected_role)
+        if not valid or expected_role not in _ROLES.values():
+            raise RoleIsolationError("Unexpected database identity or effective privileges.")
+
+    @event.listens_for(engine.sync_engine, "checkout")
+    def verify(connection, _record, _proxy):
+        # A raw asyncpg statement finishes before SQLAlchemy starts a transaction.
+        connection.run_async(check)
+
+
+async def verify_pool_identity(dsn: str, *, expected_role: str, require_tls: bool = True) -> None:
+    url, args = normalize_asyncpg_dsn(dsn, require_tls=require_tls)
+    engine = create_async_engine(url, hide_parameters=True, connect_args=args)
+    _guard_checkouts(engine, expected_role)
     try:
-        async with engine.connect() as conn:
-            row = (
-                await conn.execute(
-                    text(
-                        """
-                        SELECT
-                            current_user,
-                            r.rolsuper,
-                            r.rolcreaterole,
-                            r.rolcreatedb,
-                            r.rolbypassrls
-                        FROM pg_roles r
-                        WHERE r.rolname = current_user
-                        """
-                    )
-                )
-            ).mappings().one()
-
-            current_user = row["current_user"]
-            if current_user != expected_role:
-                raise RoleIsolationError("Database pool authenticated as unexpected role.")
-            if row["rolsuper"] or row["rolcreaterole"] or row["rolcreatedb"] or row["rolbypassrls"]:
-                raise RoleIsolationError("Database runtime role has forbidden elevated attributes.")
-
-            memberships = (
-                await conn.execute(
-                    text(
-                        """
-                        SELECT parent.rolname
-                        FROM pg_auth_members m
-                        JOIN pg_roles member ON member.oid = m.member
-                        JOIN pg_roles parent ON parent.oid = m.roleid
-                        WHERE member.rolname = current_user
-                        """
-                    )
-                )
-            ).scalars().all()
-            forbidden_found = _FORBIDDEN_ROLE_MEMBERSHIPS.intersection(memberships)
-            if forbidden_found:
-                raise RoleIsolationError("Database runtime role belongs to a privileged role.")
-    except (RoleIsolationError, DeploymentConfigError):
-        raise
-    except (OSError, SQLAlchemyError):
+        async with engine.connect():
+            pass
+    except OSError, SQLAlchemyError:
         raise PoolUnavailableError("Unable to verify database role identity.") from None
     finally:
         await engine.dispose()
@@ -152,9 +153,31 @@ class DatabasePools:
         maker = self._makers.get(key)
         if maker is not None:
             return maker
+        settings = self._settings
+        hosted = bool(
+            settings.neon_branch_id
+            or settings.expected_neon_branch_id
+            or settings.environment not in {"development", "test"}
+            or urlparse(dsn).hostname not in {"localhost", "127.0.0.1", "::1"}
+        )
+        if hosted and (
+            not settings.expected_neon_branch_id
+            or settings.neon_branch_id != settings.expected_neon_branch_id
+            or not settings.neon_endpoint_host
+        ):
+            raise DeploymentConfigError("Missing or mismatched Neon branch or endpoint.")
+        validate_runtime_dsn(
+            key,
+            dsn,
+            expected_role=_ROLES[key],
+            require_tls=hosted or settings.require_tls,
+            require_pooled=hosted or settings.require_pooled,
+            expected_host=settings.neon_endpoint_host,
+        )
         url, connect_args = normalize_asyncpg_dsn(dsn, require_tls=self._settings.require_tls)
         engine = create_async_engine(
             url,
+            hide_parameters=True,
             echo=False,
             echo_pool=False,
             pool_pre_ping=True,
@@ -163,44 +186,32 @@ class DatabasePools:
             pool_timeout=self._settings.db_pool_timeout_sec,
             connect_args=connect_args,
         )
+        _guard_checkouts(engine, _ROLES[key])
         maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         self._engines[key] = engine
         self._makers[key] = maker
         return maker
 
-    async def _yield_session(self, key: str, dsn: str | None) -> AsyncIterator[AsyncSession]:
+    async def _yield_session(self, key: str, dsn: str | None) -> AsyncGenerator[AsyncSession]:
+        maker = self._get_sessionmaker(key, dsn)
+        # Probe availability without autobegin on the service-owned session.
         try:
-            maker = self._get_sessionmaker(key, dsn)
-            session = maker()
-            # Probe connectivity inside pool boundary so optional pool outages surface cleanly.
-            await session.connection()
-        except DeploymentConfigError:
-            raise
-        except PoolUnavailableError:
-            raise
-        except (OSError, SQLAlchemyError):
+            async with self._engines[key].connect():
+                pass
+        except OSError, SQLAlchemyError:
             raise PoolUnavailableError(f"Database pool '{key}' is unavailable.") from None
 
-        try:
-            yield session
-        except BaseException:
-            if session.in_transaction():
-                await session.rollback()
-            raise
-        finally:
-            await session.close()
-
-    async def get_planning_session(self) -> AsyncIterator[AsyncSession]:
-        async for session in self._yield_session("planning", self._settings.planning_dsn):
+        async with maker() as session:
             yield session
 
-    async def get_economy_session(self) -> AsyncIterator[AsyncSession]:
-        async for session in self._yield_session("economy", self._settings.economy_dsn):
-            yield session
+    def get_planning_session(self) -> AsyncGenerator[AsyncSession]:
+        return self._yield_session("planning", self._settings.planning_dsn)
 
-    async def get_outbox_relay_session(self) -> AsyncIterator[AsyncSession]:
-        async for session in self._yield_session("relay", self._settings.relay_dsn):
-            yield session
+    def get_economy_session(self) -> AsyncGenerator[AsyncSession]:
+        return self._yield_session("economy", self._settings.economy_dsn)
+
+    def get_outbox_relay_session(self) -> AsyncGenerator[AsyncSession]:
+        return self._yield_session("relay", self._settings.relay_dsn)
 
     async def dispose(self) -> None:
         engines = list(self._engines.values())
@@ -213,19 +224,19 @@ class DatabasePools:
 async def get_planning_session(request: Request) -> AsyncIterator[AsyncSession]:
     """FastAPI dependency yielding a session authenticated as mixi_planning_role."""
     pools: DatabasePools = request.app.state.pools
-    async for session in pools.get_planning_session():
-        yield session
+    async with aclosing(pools.get_planning_session()) as sessions:
+        yield await anext(sessions)
 
 
 async def get_economy_session(request: Request) -> AsyncIterator[AsyncSession]:
     """FastAPI dependency yielding a session authenticated as mixi_economy_role."""
     pools: DatabasePools = request.app.state.pools
-    async for session in pools.get_economy_session():
-        yield session
+    async with aclosing(pools.get_economy_session()) as sessions:
+        yield await anext(sessions)
 
 
 async def get_outbox_relay_session(request: Request) -> AsyncIterator[AsyncSession]:
     """FastAPI dependency yielding a session authenticated as mixi_outbox_relay_role."""
     pools: DatabasePools = request.app.state.pools
-    async for session in pools.get_outbox_relay_session():
-        yield session
+    async with aclosing(pools.get_outbox_relay_session()) as sessions:
+        yield await anext(sessions)
