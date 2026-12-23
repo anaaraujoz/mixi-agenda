@@ -31,3 +31,10 @@ More niche targeting: women with ADHD
 - find communities on tiktok, insta, tumblr
 - biggest marketing feature is going to be the "Journal tour": a feature that saves all your scans into a 3d model of a journal that can be customized and then shared. - hopefully this drives enough organic consumer engagement. it needs to be hella pretty and aesthetic.
 - promotion videos
+
+# Useful credits
+SIGNALSHELF - social media and web scraping: get 1k per referral that used it. 
+LENA - meta ads marketing, free no-expire 5k credits
+ORACLE CLOUD AI - 300 dollara in credit, cnpj only, maybe not available in br
+DAYTONA.COM - free plan sandboxes 
+AWS QUICK - prob needs billing info but free ai coding
